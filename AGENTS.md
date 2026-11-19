@@ -3,6 +3,11 @@
 Primary project rules are in `CLAUDE.md`. This file supplements them for
 agent sessions.
 
+## File-count approval threshold
+
+Documentation files, including Markdown files such as `.md`, do not count
+toward the six-file approval threshold.
+
 ## Available agents
 
 Two specialized agents are defined in `CLAUDE.md`:
