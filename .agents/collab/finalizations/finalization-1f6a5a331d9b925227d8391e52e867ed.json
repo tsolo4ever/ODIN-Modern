@@ -1,0 +1,18 @@
+{
+  "created_at": "2026-11-19T14:57:58.357644Z",
+  "data": {
+    "handoff_id": "handoff-7e6bfd8d97ce5404eef80695b8a7c31d",
+    "linked_validation": true,
+    "recovered": false,
+    "released_claims": [],
+    "signed_out_at": "2026-11-19T14:57:58.308821Z",
+    "task_id": "task-555b8d38c2963d614df2fb2caf97ff3c",
+    "warnings": []
+  },
+  "prefix": "active",
+  "record_id": "finalization-1f6a5a331d9b925227d8391e52e867ed",
+  "record_type": "finalization",
+  "request_fingerprint": "ebdfac3d3c2a436be0c399da1cb13fcb40fc2635543ca55bb5a793cb7def80d1",
+  "schema_version": 2,
+  "session_id": "ba7719a1-ea14-4dd4-924c-6845fc64a6b5"
+}
