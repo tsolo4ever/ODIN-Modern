@@ -9,8 +9,6 @@ from ttkbootstrap.constants import *
 
 _DISK_MODES = [
     ("All blocks", "-allBlocks"),
-    ("Used blocks only", "-usedBlocks"),
-    ("VSS snapshot (used blocks via shadow copy)", "-makeSnapshot"),
 ]
 
 _COMPRESSIONS = [
@@ -25,7 +23,7 @@ _COMPRESSIONS = [
 def _flags_to_state(flags: list[str]) -> dict:
     state = {"disk_mode": "-allBlocks", "compression": "none", "split_mb": 0}
     for f in flags:
-        if f in ("-allBlocks", "-usedBlocks", "-makeSnapshot"):
+        if f == "-allBlocks":
             state["disk_mode"] = f
         elif f.startswith("-compression="):
             state["compression"] = f.split("=", 1)[1]
@@ -79,6 +77,15 @@ class ImageOptionsDialog(ttk.Toplevel):
                 variable=self._disk_var,
                 value=value,
             ).pack(anchor=W, pady=1)
+        ttk.Label(
+            dm_frame,
+            text=(
+                "ODINC backup is raw/all blocks. Use Make Image's General used-block "
+                "archive profile for approved repair/archive jobs."
+            ),
+            bootstyle="warning",
+            wraplength=420,
+        ).pack(anchor=W, pady=(6, 2))
 
         # Compression
         comp_frame = ttk.LabelFrame(outer, text="Compression")  # type: ignore[attr-defined]

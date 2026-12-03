@@ -8,12 +8,17 @@ than parsed console dots, and the output is a plain dd-style image with no
 container header (optionally gzip-compressed).
 """
 
+import os
 import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
 
 from clone_worker import CloneStatus
+from compact_image import (
+    compact_manifest_path,
+    write_manifest,
+)
 
 # pyimager lives in scripts/ alongside the other card tooling.
 _SCRIPTS = Path(__file__).resolve().parent / "scripts"
@@ -21,6 +26,15 @@ if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
 
 import pyimager  # noqa: E402
+from ext4_compact_capture import (  # noqa: E402
+    Ext4CompactCaptureCancelled,
+    capture_ext4_compact,
+)
+from used_block_archive import (  # noqa: E402
+    UsedBlockArchiveCancelled,
+    archive_path,
+    capture_used_block_archive,
+)
 
 
 def randomize_disk_signature(disk_number: int, volumes=None) -> bytes:
@@ -56,6 +70,12 @@ class PyImagerWorker:
         partition: int | None = None,
         sha1: bool = True,
         gzip_level: int | None = None,
+        compact: bool = False,
+        used_block_archive: bool = False,
+        expected_size: int = 0,
+        expected_serial: str = "",
+        cleanup_script: str | None = None,
+        expected_source: dict | None = None,
     ):
         self._root = root
         self._disk = disk_number
@@ -63,6 +83,13 @@ class PyImagerWorker:
         self._partition = partition
         self._sha1 = sha1
         self._gzip_level = gzip_level
+        self._compact = compact
+        self._used_block_archive = used_block_archive
+        self._expected_size = expected_size
+        self._expected_serial = expected_serial.strip()
+        self._expected_source = dict(expected_source) if expected_source is not None else None
+        self.error = ""
+        self._cleanup_script = (cleanup_script or "").strip()
         self._on_progress = on_progress
         self._on_log = on_log
         self._on_done = on_done
@@ -91,32 +118,29 @@ class PyImagerWorker:
 
     def _run(self):
         try:
-            meta = pyimager.image_disk(
-                self._disk,
-                self._image,
-                partition=self._partition,
-                sha1=self._sha1,
-                gzip_level=self._gzip_level,
-                force=True,  # dialog already confirmed any overwrite
-                on_progress=self._progress,
-                on_log=self._fire_log,
-                should_cancel=self._cancel.is_set,
-            )
+            if self._used_block_archive:
+                meta = self._capture_used_block_archive()
+            else:
+                meta = self._capture_compact() if self._compact else self._capture_raw()
         except Exception as exc:  # noqa: BLE001 - surfaced to the UI
-            self._fire_log(f"pyimager failed: {type(exc).__name__}: {exc}")
+            self.error = f"{type(exc).__name__}: {exc}"
+            self._fire_log(f"pyimager failed: {self.error}")
             self._finish(CloneStatus.FAILED)
             return
 
         self.result = meta
         if meta.get("cancelled"):
-            self._fire_log("Stopped by user - partial image left on disk.")
+            if self._used_block_archive:
+                self._fire_log("Stopped by user - temporary archive files removed.")
+            elif self._compact:
+                self._fire_log("Stopped by user - temporary compact-image files removed.")
+            else:
+                self._fire_log("Stopped by user - partial image left on disk.")
             self._finish(CloneStatus.STOPPED)
             return
 
         if meta["bytes_written"] != meta["region_length"]:
-            self._fire_log(
-                f"Short read: {meta['bytes_written']} of "
-                f"{meta['region_length']} bytes")
+            self._fire_log(f"Short read: {meta['bytes_written']} of {meta['region_length']} bytes")
             self._finish(CloneStatus.FAILED)
             return
 
@@ -124,8 +148,8 @@ class PyImagerWorker:
             # Not fatal - the image is complete and correctly aligned, but the
             # bad sectors were zero-filled, so say so loudly.
             self._fire_log(
-                f"WARNING: {meta['bad_sector_count']} unreadable sector(s) "
-                f"were zero-filled")
+                f"WARNING: {meta['bad_sector_count']} unreadable sector(s) were zero-filled"
+            )
 
         digest = meta["digests"].get("sha256", "")
         extra = ""
@@ -134,13 +158,100 @@ class PyImagerWorker:
             extra = f", gzip {pct:.0f}% of raw"
         self._fire_log(
             f"Imaged {meta['bytes_written']} bytes in {meta['duration_s']}s"
-            f"{extra}  sha256 {digest[:16]}…")
+            f"{extra}  sha256 {digest[:16]}…"
+        )
         self._finish(CloneStatus.DONE)
+
+    def _capture_raw(self) -> dict:
+        return pyimager.image_disk(
+            self._disk,
+            self._image,
+            partition=self._partition,
+            sha1=self._sha1,
+            gzip_level=self._gzip_level,
+            force=True,
+            on_progress=self._progress,
+            on_log=self._fire_log,
+            should_cancel=self._cancel.is_set,
+        )
+
+    def _capture_compact(self) -> dict:
+        output = Path(self._image)
+        manifest_path = compact_manifest_path(output)
+        temp_image = output.with_name(output.name + ".partial")
+        temp_manifest = manifest_path.with_name(manifest_path.name + ".partial")
+        for path in (temp_image, temp_manifest):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+
+        try:
+            try:
+                meta, manifest = capture_ext4_compact(
+                    self._disk,
+                    temp_image,
+                    expected_size=self._expected_size,
+                    expected_serial=self._expected_serial,
+                    include_sha1=self._sha1,
+                    should_cancel=self._cancel.is_set,
+                    on_progress=self._progress_percent,
+                    on_log=self._fire_log,
+                    cleanup_script_path=(
+                        Path(self._cleanup_script) if self._cleanup_script else None
+                    ),
+                )
+            except Ext4CompactCaptureCancelled:
+                return {
+                    "cancelled": True,
+                    "bytes_written": 0,
+                    "region_length": 0,
+                    "bad_sector_count": 0,
+                    "digests": {},
+                }
+            write_manifest(temp_manifest, manifest)
+            os.replace(temp_image, output)
+            os.replace(temp_manifest, manifest_path)
+            meta["manifest"] = str(manifest_path)
+            return meta
+        finally:
+            for path in (temp_image, temp_manifest):
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+
+    def _capture_used_block_archive(self) -> dict:
+        output = archive_path(self._image)
+        try:
+            meta, _manifest = capture_used_block_archive(
+                self._disk,
+                output,
+                expected_size=self._expected_size,
+                expected_serial=self._expected_serial,
+                expected_source=self._expected_source,
+                should_cancel=self._cancel.is_set,
+                on_progress=self._progress_percent,
+                on_log=self._fire_log,
+            )
+        except UsedBlockArchiveCancelled:
+            return {
+                "cancelled": True,
+                "bytes_written": 0,
+                "region_length": 0,
+                "bad_sector_count": 0,
+                "digests": {},
+            }
+        self._image = str(output)
+        return meta
 
     # ── callbacks (marshalled onto the Tk thread) ────────────────────────────
 
     def _progress(self, done: int, total: int):
         pct = int(done * 100 / total) if total else 0
+        self._progress_percent(pct)
+
+    def _progress_percent(self, pct: int):
         if pct != self._last_pct:
             self._last_pct = pct
             self._call(self._on_progress, pct)
@@ -252,8 +363,8 @@ class PyImagerRestoreWorker:
 
         digest = meta["digests"].get("sha256", "")
         self._fire_log(
-            f"Flashed {meta['bytes_written']} bytes in {meta['duration_s']}s "
-            f"sha256 {digest[:16]}…")
+            f"Flashed {meta['bytes_written']} bytes in {meta['duration_s']}s sha256 {digest[:16]}…"
+        )
         self._finish(CloneStatus.DONE)
 
     # ── callbacks (marshalled onto the Tk thread) ────────────────────────────

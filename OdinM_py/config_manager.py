@@ -10,9 +10,11 @@ DEFAULTS = {
     "max_concurrent": "3",
     "auto_clone": "false",
     "last_image": "",
+    "last_output_dir": "",
     "verify_after_clone": "false",
     "stop_on_verify_fail": "false",
     "show_flash_widget": "true",
+    "keep_completed_disks_locked": "true",
     "max_drive_gb": "8",
     # How many removable disks get considered for a slot at all, per
     # refresh - beyond this, extras are excluded the same way an oversized
@@ -20,7 +22,7 @@ DEFAULTS = {
     "max_disks": "5",
     # Imaging/flashing engine: "odin" drives ODINC.exe, "pyimager" uses the
     # built-in Python imager (scripts/pyimager.py).
-    "engine": "odin",
+    "engine": "pyimager",
 }
 
 ENGINE_ODIN = "odin"
@@ -76,6 +78,9 @@ class ConfigManager:
     def get_last_image(self) -> str:
         return self._cfg["settings"].get("last_image", "")
 
+    def get_last_output_dir(self) -> str:
+        return self._cfg["settings"].get("last_output_dir", "").strip()
+
     def get_verify_after_clone(self) -> bool:
         return self._cfg["settings"].get("verify_after_clone", "false").lower() == "true"
 
@@ -84,6 +89,12 @@ class ConfigManager:
 
     def get_show_flash_widget(self) -> bool:
         return self._cfg["settings"].get("show_flash_widget", "true").lower() == "true"
+
+    def get_keep_completed_disks_locked(self) -> bool:
+        return (
+            self._cfg["settings"].get("keep_completed_disks_locked", "true").lower()
+            == "true"
+        )
 
     def get_max_drive_gb(self) -> int:
         try:
@@ -129,6 +140,10 @@ class ConfigManager:
         self._cfg["settings"]["last_image"] = path
         self._save()
 
+    def set_last_output_dir(self, path: str):
+        self._cfg["settings"]["last_output_dir"] = path
+        self._save()
+
     def set_verify_after_clone(self, v: bool):
         self._cfg["settings"]["verify_after_clone"] = "true" if v else "false"
         self._save()
@@ -139,6 +154,10 @@ class ConfigManager:
 
     def set_show_flash_widget(self, v: bool):
         self._cfg["settings"]["show_flash_widget"] = "true" if v else "false"
+        self._save()
+
+    def set_keep_completed_disks_locked(self, v: bool):
+        self._cfg["settings"]["keep_completed_disks_locked"] = "true" if v else "false"
         self._save()
 
     def set_engine(self, value: str):

@@ -6,12 +6,15 @@ OdinMApp — wires config, drive monitor, clone workers, and UI together.
 import os
 import time
 from collections import deque
+from dataclasses import replace
+from tkinter import messagebox
 
 import ttkbootstrap as ttk
 from ttkbootstrap.constants import *
 
 from clone_worker import CloneStatus, CloneWorker
 from config_manager import ConfigManager
+from confirmed_disk import ConfirmationManager
 from drive_manager import (
     DriveInfo,
     DriveMonitor,
@@ -20,50 +23,39 @@ from drive_manager import (
     is_disk_removable,
 )
 from hash_worker import HashStatus, HashWorker
-from partition_reader import get_image_hash_region, read_mbr_partitions
+from guarded_restore import (
+    GuardedRestoreCoordinator,
+    MultiFlashNativeRestoreWorker,
+    requires_native_restore,
+)
+from odinm_version import VERSION_TEXT
+from partition_reader import get_image_hash_region
+from partition_waiter import PartitionTableWaiter
 from pyimager_worker import PyImagerRestoreWorker, randomize_disk_signature
+from runtime_interlock import wsl_bridge_running
 from ui.flash_status_window import FlashStatusWindow
-from ui.main_window import MainWindow, NUM_SLOTS
+from ui.main_window import (
+    MainWindow,
+    NUM_SLOTS,
+    call_flash_widget,
+    format_eta,
+    format_speed,
+    sync_flash_widget,
+)
 
-APP_TITLE = "OdinM_py v2 — Multi-Drive Clone Tool"
-
-
-def _fmt_eta(seconds: float) -> str:
-    s = int(seconds)
-    if s >= 3600:
-        return f"~{s // 3600}h {(s % 3600) // 60}m"
-    if s >= 60:
-        return f"~{s // 60}m {s % 60:02d}s"
-    return f"~{s}s"
-
-
-def _fmt_speed(bps: float) -> str:
-    if bps >= 1 << 30:
-        return f"{bps / (1 << 30):.1f} GB/s"
-    if bps >= 1 << 20:
-        return f"{bps / (1 << 20):.1f} MB/s"
-    if bps >= 1 << 10:
-        return f"{bps / (1 << 10):.0f} KB/s"
-    return f"{bps:.0f} B/s"
+APP_TITLE = f"OdinM_py v{VERSION_TEXT} — Multi-Drive Clone Tool"
 
 
 MIN_WIDTH = 780
 MIN_HEIGHT = 560
 
-# How long a newly-inserted drive must sit connected before auto-clone starts
-# writing to it - gives Windows/the reader a moment to settle after insertion
-# rather than writing the instant the card is first detected.
-AUTO_CLONE_DELAY_MS = 5000
+AUTO_CLONE_DELAY_MS = 5000  # let a newly inserted card settle before Auto-Flash
 
-# How long a slot's confirmed lock survives after its disk is confirmed
-# removed. The same disk number reappearing within this window is still
-# treated as confirmed (no re-click needed, auto-clone can proceed) - only
-# after this long with it still gone does the lock actually expire.
-CONFIRM_LOCK_GRACE_MS = 15 * 60 * 1000
+CONFIRM_LOCK_GRACE_MS = 15 * 60 * 1000  # preserve confirmation across a brief reconnect
 
 
 class OdinMApp:
-    def __init__(self, config: ConfigManager):
+    def __init__(self, config: ConfigManager, *, confirmation_manager_factory=ConfirmationManager):
         self._config = config
 
         self._root = ttk.Window(
@@ -82,15 +74,20 @@ class OdinMApp:
             self._root.iconbitmap(_icon)
 
         self._window = MainWindow(self._root, config)
+        self._guarded_restore = GuardedRestoreCoordinator(self._root, self._window)
+        self._wsl_bridge_warning_shown = False
         self._wire_callbacks()
 
         # Drive slots: letter → slot index mapping
         self._drives: list[DriveInfo | None] = [None] * NUM_SLOTS
-        self._workers: dict[int, CloneWorker | PyImagerRestoreWorker] = {}
+        self._workers: dict[
+            int, CloneWorker | PyImagerRestoreWorker | MultiFlashNativeRestoreWorker
+        ] = {}
         self._queue: list[int] = []  # slot indices waiting to start
         # slot → deque of (timestamp, pct) samples for rolling speed window
         self._speed_samples: dict[int, deque] = {}
         self._verify_workers: dict[int, HashWorker] = {}
+        self._partition_waiters: dict[int, PartitionTableWaiter] = {}
         # disk numbers that just finished cloning — cleared when drive is removed
         # so the same physical card does not trigger a second auto-clone
         self._finished_disk_nums: set = set()
@@ -113,11 +110,30 @@ class OdinMApp:
         if self._config.get_show_flash_widget():
             self._show_flash_widget()
 
+        self._confirmation = confirmation_manager_factory(self._root)
         self._monitor = DriveMonitor(self._root, self._on_drives_changed)
         self._monitor.refresh()  # populate the initial slot state on launch
+        self._root.after_idle(self._show_startup_interlock_warning)
 
     def run(self):
         self._root.mainloop()
+
+    def wait_for_flash_shutdown(self) -> None:
+        """Finish active disk operations before main restores Windows automount."""
+        workers = list(self._workers.values()) + list(self._verify_workers.values())
+        if self._guarded_restore.worker is not None:
+            workers.append(self._guarded_restore.worker)
+        for waiter in self._partition_waiters.values():
+            waiter.stop()
+        for worker in workers:
+            thread = worker._thread
+            if thread is not None and thread.is_alive():
+                worker.stop()
+        for worker in workers:
+            thread = worker._thread
+            if thread is not None:
+                thread.join()
+        self._confirmation.close()
 
     # ── callback wiring ───────────────────────────────────────────────────────
 
@@ -134,6 +150,66 @@ class OdinMApp:
         self._window.on_verify_stored = self._verify_stored
         self._window.on_make_image = self._make_image
         self._window.on_flash_widget_toggle = self._on_flash_widget_toggle
+        self._window.on_request_guarded_mode = self._can_enter_guarded_mode
+        self._window.on_guarded_mode_entered = self._enter_guarded_mode
+        self._window.on_multi_mode_entered = self._return_to_multi_mode
+        self._window.on_prepare_guarded_flash = self._prepare_guarded_flash
+        self._window.on_stop_guarded_flash = self._guarded_restore.stop
+
+    def _wsl_bridge_blocks(self, operation: str) -> bool:
+        if not wsl_bridge_running():
+            self._wsl_bridge_warning_shown = False
+            return False
+        message = (
+            "WSL Bridge is running. Close it before using ODIN to clone, flash, "
+            f"verify, or capture a disk. The requested {operation} was not started."
+        )
+        self._window.log(f"[Safety] {message}")
+        if not self._wsl_bridge_warning_shown:
+            messagebox.showwarning(
+                "Close WSL Bridge first",
+                message,
+                parent=self._root,
+            )
+            self._wsl_bridge_warning_shown = True
+        return True
+
+    def _show_startup_interlock_warning(self) -> None:
+        self._wsl_bridge_blocks("disk operation")
+
+    def _prepare_guarded_flash(self, disk, plan) -> None:
+        if self._wsl_bridge_blocks("guarded flash"):
+            return
+        self._guarded_restore.prepare(disk, plan)
+
+    def _can_enter_guarded_mode(self) -> tuple[bool, str]:
+        if self._confirmation.busy or any(self._confirmation.get(i) for i in range(NUM_SLOTS)):
+            return False, "Remove isolated Multi Flash disks and finish confirmation first."
+        active_workers = any(w.status == CloneStatus.RUNNING for w in self._workers.values())
+        active_verifiers = any(w.status == HashStatus.RUNNING for w in self._verify_workers.values())
+        if active_workers or active_verifiers or self._queue or self._partition_waiters:
+            return False, "Stop all Multi Flash writes, queued work, and verification first."
+        if any(
+            isinstance(worker, MultiFlashNativeRestoreWorker)
+            and worker.has_retained_locks
+            for worker in self._workers.values()
+        ):
+            return False, "Remove locked Multi Flash disks before entering guarded mode."
+        return True, ""
+
+    def _enter_guarded_mode(self):
+        for job in self._auto_clone_pending.values():
+            self._root.after_cancel(job)
+        self._auto_clone_pending.clear()
+        self._monitor.pause()
+        if self._flash_widget is not None and self._flash_widget.winfo_exists():
+            self._flash_widget.withdraw()
+
+    def _return_to_multi_mode(self):
+        self._monitor.resume()
+        self._monitor.refresh()
+        if self._config.get_show_flash_widget():
+            self._show_flash_widget()
 
     # ── drive monitor callback ────────────────────────────────────────────────
 
@@ -143,9 +219,8 @@ class OdinMApp:
         disks. A disk matching a slot's pending confirm-lock expiry
         (reconnected within its 15-minute grace) reclaims that exact slot,
         resumes being watched, and needs no fresh Confirm click. Already-
-        occupied slots are left completely alone - once confirmed, that
-        slot's own DriveMonitor.watch_slot() call is what notices a removal;
-        this function never touches an occupied slot's contents.
+        unconfirmed occupants refresh their metadata in place. Confirmed
+        slots retain their own watcher and live operation state.
         """
         # Apply max drive size filter — keeps oversized drives (e.g. a dev
         # USB stick) out of slots and auto-clone entirely. 0 = no limit.
@@ -177,16 +252,19 @@ class OdinMApp:
         # yet (watch_slot only starts once a slot is confirmed), so a
         # manual refresh is the only thing that can notice one of these
         # disappeared before the operator got to Confirm it.
-        current_disk_nums = {d.disk_number for d in drives}
+        current_by_number = {d.disk_number: d for d in drives}
         for i in range(NUM_SLOTS):
             prev = self._drives[i]
             if prev is None:
                 continue
             if self._locked_disk_nums.get(i) == prev.disk_number:
                 continue  # confirmed - its own watch_slot() owns this
-            if prev.disk_number in current_disk_nums:
-                continue  # still there
+            if prev.disk_number in current_by_number:
+                self._drives[i] = current_by_number[prev.disk_number]
+                self._flash_displayed_disk_nums.pop(i, None)
+                continue
             self._drives[i] = None
+            self._confirmation.release(i)
             pending = self._auto_clone_pending.pop(prev.disk_number, None)
             if pending is not None:
                 self._root.after_cancel(pending)
@@ -215,12 +293,16 @@ class OdinMApp:
             free_slots.remove(pending_slot)
             self._reclaim_pending_slot(pending_slot, d)
 
-        for slot, d in zip(free_slots, still_unplaced):
+        for slot, d in zip(free_slots, still_unplaced, strict=False):
             self._drives[slot] = d
             # Not confirmed yet - just settle-delay bookkeeping for auto-
             # clone; _auto_clone_delayed() still waits on Confirm before
             # ever actually starting anything.
-            if self._config.get_auto_clone() and d.disk_number not in self._auto_clone_pending:
+            if (
+                self._window.multi_flash_active
+                and self._config.get_auto_clone()
+                and d.disk_number not in self._auto_clone_pending
+            ):
                 self._window.log(
                     f"[Auto] New drive in slot {slot + 1} — waiting "
                     f"{AUTO_CLONE_DELAY_MS // 1000}s for it to settle"
@@ -243,6 +325,7 @@ class OdinMApp:
         drive = self._drives[idx]
         disk_number = drive.disk_number if drive is not None else self._locked_disk_nums.get(idx)
         self._drives[idx] = None
+        self._confirmation.release(idx)
         if disk_number is not None:
             self._finished_disk_nums.discard(disk_number)
             pending = self._auto_clone_pending.pop(disk_number, None)
@@ -261,6 +344,17 @@ class OdinMApp:
                     on_return=lambda i=idx, dn=disk_number: self._on_slot_disk_returned(i, dn),
                 )
         w = self._workers.get(idx)
+        if isinstance(w, MultiFlashNativeRestoreWorker) and w.has_retained_locks:
+            w.release_retained_locks()
+            self._window.log(f"[Slot {idx + 1}] Retained volume lock released after removal.")
+        verifier = self._verify_workers.get(idx)
+        if verifier is not None and verifier.status == HashStatus.RUNNING:
+            self._window.log(f"[Slot {idx + 1}] Drive removed during verification — aborting.")
+            verifier.stop()
+        waiter = self._partition_waiters.pop(idx, None)
+        if waiter is not None:
+            waiter.stop()
+            self._drain_queue()
         if w is not None and w.status == CloneStatus.RUNNING:
             self._window.log(f"[Slot {idx + 1}] Drive removed during flash — aborting.")
             self._speed_samples.pop(idx, None)
@@ -295,19 +389,16 @@ class OdinMApp:
         refresh reclaim path in _on_drives_changed() and the automatic
         watch_for_return() path above."""
         self._drives[idx] = d
+        self._locked_disk_nums.pop(idx, None)
         job = self._lock_expiry_jobs.pop(idx, None)
         if job is not None:
             self._root.after_cancel(job)
         self._window.log(
             f"[Slot {idx + 1}] Reconnected within its confirm "
-            "grace period — still locked, no re-confirm needed."
-        )
-        self._monitor.watch_slot(
-            idx, d.disk_number,
-            on_missing=lambda i=idx: self._on_slot_disk_missing(i),
+            "grace period — re-isolating before returning to ready."
         )
         self._window.update_drives(self._drives, self._locked_disk_nums)
-        self._try_auto_clone(idx)
+        self._confirm_slot(idx)
 
     def _try_auto_clone(self, idx: int):
         """If auto-clone is on and this now-confirmed slot is otherwise
@@ -315,7 +406,7 @@ class OdinMApp:
         reclaim path in _on_drives_changed() - both represent a slot
         becoming confirmed without going through the fresh-disk settle-
         delay path that _auto_clone_delayed() handles."""
-        if not self._config.get_auto_clone():
+        if not self._window.multi_flash_active or not self._config.get_auto_clone():
             return
         drive = self._drives[idx]
         if drive is None or drive.disk_number in self._finished_disk_nums:
@@ -335,7 +426,7 @@ class OdinMApp:
         pulled, swapped, or auto-clone/the image may have changed during the
         wait."""
         self._auto_clone_pending.pop(disk_number, None)
-        if not self._config.get_auto_clone():
+        if not self._window.multi_flash_active or not self._config.get_auto_clone():
             return
         image = self._window.image_path
         if not image or not os.path.isfile(image):
@@ -360,20 +451,52 @@ class OdinMApp:
         self._start_slot(idx)
 
     def _confirm_slot(self, idx: int):
-        """Operator clicked the "Confirm" status badge - lock this slot onto
-        its currently-detected disk number and start watching that specific
-        disk (independent of every other slot) for removal. Refuses
-        (silently) if the drive already vanished before the click was
-        processed."""
+        """Acquire filesystem isolation before a slot becomes ready to flash."""
+        if self._wsl_bridge_blocks("target isolation"):
+            return
         drive = self._drives[idx]
         if drive is None:
             return
+        if self._locked_disk_nums.get(idx) == drive.disk_number and self._confirmation.get(idx):
+            return
+        self._window.log(f"[Slot {idx + 1}] Isolating Disk {drive.disk_number} from Windows...")
+        self._confirmation.request(
+            idx, drive, self._window.image_path,
+            lambda lease, i=idx: self._finish_confirmation(i, lease),
+            lambda error, i=idx: self._confirmation_failed(i, error),
+        )
+
+    def _confirmation_failed(self, idx, error):
+        self._locked_disk_nums.pop(idx, None)
+        self._window.update_drives(self._drives, self._locked_disk_nums)
+        self._window.log(f"[Slot {idx + 1}] Confirm failed: {error}")
+
+    def _finish_confirmation(self, idx, lease):
+        drive = self._drives[idx]
+        if drive is None or drive.disk_number != lease.disk.disk_number:
+            self._confirmation.release(idx)
+            return
+        previous = self._workers.get(idx)
+        if previous is not None:
+            thread = getattr(previous, "_thread", None)
+            if previous.status == CloneStatus.RUNNING or (thread and thread.is_alive()):
+                self._confirmation.release(idx)
+                self._window.log(f"[Slot {idx + 1}] Wait for the previous flash to stop, then Confirm.")
+                return
+            self._workers.pop(idx)
+        self._drives[idx] = replace(drive, first_letter="", all_letters=[])
+        self._window.update_drives(self._drives, self._locked_disk_nums)
         self._locked_disk_nums[idx] = drive.disk_number
         expiry = self._lock_expiry_jobs.pop(idx, None)
         if expiry is not None:
             self._root.after_cancel(expiry)
         self._window.confirm_slot(idx)
-        self._window.log(f"[Slot {idx + 1}] Confirmed — locked to Disk {drive.disk_number}.")
+        self._window.log(
+            f"[Slot {idx + 1}] Confirmed — Disk {drive.disk_number} volumes locked and "
+            "Windows mount points removed. Isolation stays held until removal or app exit."
+        )
+        self._flash_displayed_disk_nums.pop(idx, None)
+        self._mirror_drives_to_flash()
         self._monitor.watch_slot(
             idx, drive.disk_number,
             on_missing=lambda i=idx: self._on_slot_disk_missing(i),
@@ -406,6 +529,11 @@ class OdinMApp:
     # ── start / stop ──────────────────────────────────────────────────────────
 
     def _start_slot(self, idx: int):
+        if self._wsl_bridge_blocks("clone"):
+            return
+        if not self._window.multi_flash_active:
+            self._window.log("[Guarded] Multi Flash start blocked while guarded mode is active.")
+            return
         image = self._window.image_path
         if not image:
             self._window.log("[Error] No image file selected.")
@@ -417,6 +545,19 @@ class OdinMApp:
         if drive is None:
             self._window.log(f"[Error] Slot {idx + 1} has no drive.")
             return
+        existing = self._workers.get(idx)
+        held = self._confirmation.get(idx)
+        if existing is not None and existing.status in {
+            CloneStatus.DONE, CloneStatus.FAILED, CloneStatus.STOPPED,
+        } and (
+            (held is not None and held.active)
+            or (isinstance(existing, MultiFlashNativeRestoreWorker) and existing.has_retained_locks)
+        ):
+            self._window.log(
+                f"[Error] Slot {idx + 1} is holding its disk locked — "
+                "remove it before starting another flash."
+            )
+            return
         if not is_disk_removable(drive.disk_number):
             self._window.log(
                 f"[Error] Slot {idx + 1} (Disk {drive.disk_number}) is not a removable drive — aborted."
@@ -426,6 +567,10 @@ class OdinMApp:
             self._window.log(
                 f"[Error] Slot {idx + 1} is not confirmed — click Confirm before starting."
             )
+            return
+        verifier = self._verify_workers.get(idx)
+        if verifier is not None and verifier.status == HashStatus.RUNNING:
+            self._window.log(f"[Error] Slot {idx + 1} is currently being verified.")
             return
 
         max_conc = self._config.get_max_concurrent()
@@ -442,17 +587,38 @@ class OdinMApp:
         self._launch(idx)
 
     def _launch(self, idx: int):
+        if not self._window.multi_flash_active:
+            self._window.log("[Guarded] Queued Multi Flash launch blocked.")
+            return
         drive = self._drives[idx]
         if drive is None:
             return
         image = self._window.image_path
         size_bytes = drive.size_bytes
+        isolation = self._confirmation.get(idx)
+        if isolation is None or not isolation.active:
+            self._window.log(f"[Slot {idx + 1}] Confirm again before flashing: isolation is absent.")
+            return
+        use_native_restore = (
+            requires_native_restore(image) or self._config.get_keep_completed_disks_locked()
+        )
+        phase_state = {"name": "native-start" if use_native_restore else "legacy"}
         self._speed_samples[idx] = deque(maxlen=6)  # 6 points = 5 intervals
+
+        def _on_phase(phase: str, i: int = idx):
+            phase_state["name"] = phase
+            self._speed_samples[i] = deque(maxlen=6)
+            self._window.set_slot_phase(i, phase)
+            self._window.set_slot_speed(i, "")
+            self._window.set_slot_eta(i, "")
+            self._flash_set_phase(i, phase)
+            self._flash_set_speed(i, "")
+            self._flash_set_eta(i, "")
 
         def _on_progress(pct: int, i: int = idx, sz: int = size_bytes):
             self._window.set_slot_progress(i, pct)
             self._flash_set_progress(i, pct)
-            if pct > 0 and sz > 0:
+            if pct > 0 and sz > 0 and phase_state["name"] in {"legacy", "write"}:
                 samples = self._speed_samples.get(i)
                 if samples is not None:
                     samples.append((time.time(), pct))
@@ -462,8 +628,8 @@ class OdinMApp:
                         dt = t1 - t0
                         if dt > 0 and p1 > p0:
                             bps = (p1 - p0) / 100.0 * sz / dt
-                            spd = _fmt_speed(bps)
-                            eta = _fmt_eta((100 - p1) / 100.0 * sz / bps)
+                            spd = format_speed(bps)
+                            eta = format_eta((100 - p1) / 100.0 * sz / bps)
                             self._window.set_slot_speed(i, spd)
                             self._window.set_slot_eta(i, eta)
                             self._flash_set_speed(i, spd)
@@ -476,7 +642,23 @@ class OdinMApp:
             self._on_worker_done(i, status)
 
         use_pyimager = self._config.use_pyimager()
-        if use_pyimager:
+        if use_native_restore:
+            worker = MultiFlashNativeRestoreWorker(
+                root=self._root,
+                disk_number=drive.disk_number,
+                image_path=image,
+                on_progress=_on_progress,
+                on_log=_on_log,
+                on_done=_on_done,
+                on_phase=_on_phase,
+                expected_size=drive.size_bytes,
+                expected_serial=drive.hw_serial,
+                expected_model=drive.model,
+                randomize_signature=True,
+                retain_volume_locks=True,
+                isolation=isolation,
+            )
+        elif use_pyimager:
             worker = PyImagerRestoreWorker(
                 root=self._root,
                 disk_number=drive.disk_number,
@@ -499,7 +681,11 @@ class OdinMApp:
         self._workers[idx] = worker
         self._window.set_slot_status(idx, CloneStatus.RUNNING)
         self._flash_set_status(idx, CloneStatus.RUNNING)
-        engine = "pyimager" if use_pyimager else "ODINC"
+        engine = (
+            "native verified restore"
+            if use_native_restore
+            else "pyimager" if use_pyimager else "ODINC"
+        )
         self._window.log(
             f"[Slot {idx + 1}] Starting clone ({engine}) → {drive.target_path}  ({drive.display})"
         )
@@ -509,6 +695,8 @@ class OdinMApp:
         return sum(1 for w in self._workers.values() if w.status == CloneStatus.RUNNING)
 
     def _drain_queue(self):
+        if not self._window.multi_flash_active:
+            return
         max_conc = self._config.get_max_concurrent()
         while self._queue and self._running_count() < max_conc:
             next_idx = self._queue.pop(0)
@@ -527,15 +715,26 @@ class OdinMApp:
                 self._flash_set_drive(idx, drive.display)
             return
         worker = self._workers.get(idx)
-        if worker:
+        stopped = False
+        if worker is not None and worker.status == CloneStatus.RUNNING:
             self._speed_samples.pop(idx, None)
             worker.stop()
-            verifier = self._verify_workers.get(idx)
-            if verifier:
-                verifier.stop()
+            stopped = True
+        verifier = self._verify_workers.get(idx)
+        if verifier is not None and verifier.status == HashStatus.RUNNING:
+            verifier.stop()
+            stopped = True
+        waiter = self._partition_waiters.pop(idx, None)
+        if waiter is not None:
+            waiter.stop()
+            stopped = True
+            self._drain_queue()
+        if stopped:
             self._window.log(f"[Slot {idx + 1}] Stop requested.")
 
     def _start_all(self):
+        if not self._window.multi_flash_active:
+            return
         for i in range(NUM_SLOTS):
             if self._drives[i] is not None:
                 w = self._workers.get(i)
@@ -552,6 +751,9 @@ class OdinMApp:
         for verifier in self._verify_workers.values():
             if verifier.status == HashStatus.RUNNING:
                 verifier.stop()
+        for waiter in self._partition_waiters.values():
+            waiter.stop()
+        self._partition_waiters.clear()
 
     def _refresh_disks(self):
         """Force an immediate re-scan instead of waiting on the automatic
@@ -598,6 +800,8 @@ class OdinMApp:
         StoredHashDialog(self._root, image)
 
     def _make_image(self):
+        if self._wsl_bridge_blocks("image capture"):
+            return
         from ui.make_image_dialog import MakeImageDialog
 
         MakeImageDialog(self._root, self._config.get_odinc_path(), self._config)
@@ -607,10 +811,24 @@ class OdinMApp:
         # re-trigger until the card is physically removed and reinserted.
         # Failed clones remain eligible for retry on reseat.
         drive = self._drives[idx]
+        worker = self._workers.get(idx)
+        if isinstance(worker, MultiFlashNativeRestoreWorker) and (
+            drive is None or drive.disk_number != worker._disk_number
+        ):
+            # Removal can precede the worker's final handoff of retained handles.
+            worker.release_retained_locks()
+            self._window.log(f"[Slot {idx + 1}] Flash ended after target removal.")
+            self._drain_queue()
+            return
         if drive is not None and status == CloneStatus.DONE:
             self._finished_disk_nums.add(drive.disk_number)
-        auto_verify = self._config.get_verify_after_clone()
-        offer_verify = status == CloneStatus.DONE and not auto_verify
+        native_verified = bool(
+            isinstance(worker, MultiFlashNativeRestoreWorker)
+            and worker.result is not None
+            and worker.result.verified
+        )
+        auto_verify = self._config.get_verify_after_clone() and not native_verified
+        offer_verify = status == CloneStatus.DONE and not auto_verify and not native_verified
         self._window.set_slot_status(idx, status, offer_verify=offer_verify)
         self._flash_set_status(idx, status)
         label = {
@@ -622,7 +840,22 @@ class OdinMApp:
         if status == CloneStatus.DONE:
             self._window.set_slot_progress(idx, 100)
             self._flash_set_progress(idx, 100)
-            if auto_verify:
+            if native_verified:
+                self._window.log(
+                    f"[Slot {idx + 1}] Mandatory native read-back verification passed."
+                )
+                if worker.result.signature_randomized:
+                    self._window.log(
+                        f"[Slot {idx + 1}] Disk signature randomized under the verified lock."
+                    )
+                else:
+                    self._fix_disk_signature(idx)
+                if worker.has_retained_locks:
+                    self._window.log(
+                        f"[Slot {idx + 1}] Completed disk remains locked — pull it now."
+                    )
+                drain_now = True
+            elif auto_verify:
                 drain_now = not self._start_target_verify(idx)
             else:
                 # Signature fix is deferred until a verify actually runs (see
@@ -631,6 +864,14 @@ class OdinMApp:
                 # (see _verify_slot()), or just pull the card and skip it.
                 drain_now = True
         else:
+            held = self._confirmation.get(idx)
+            if (held is not None and held.active) or (
+                isinstance(worker, MultiFlashNativeRestoreWorker) and worker.has_retained_locks
+            ):
+                self._window.log(
+                    f"[Slot {idx + 1}] Unverified disk remains locked — "
+                    "remove it before retrying."
+                )
             drain_now = True
         self._speed_samples.pop(idx, None)
         self._window.set_slot_speed(idx, "")
@@ -641,24 +882,44 @@ class OdinMApp:
             self._drain_queue()
 
     def _verify_slot(self, idx: int):
-        """Operator clicked "Verify" - offered instead of "Start" right
-        after a flash completes with verify-after-clone turned off, so a
-        card can still be checked on demand without enabling it globally.
-        Runs the exact same target-disk hash check the auto-verify path
-        uses (_start_target_verify -> _on_target_verify_done), including
-        fixing the disk signature afterward on success.
-
-        Flips the button back to "Start" immediately (matching how the
-        auto-verify path already looks throughout its own verify pass) so
-        a second click can't launch a duplicate verify against the same
-        drive.
-        """
-        if self._drives[idx] is None:
+        """Run the normal target verification on a confirmed idle disk."""
+        drive = self._drives[idx]
+        if drive is None:
+            self._window.log(f"[Verify] Slot {idx + 1} has no drive.")
             return
-        self._window.set_slot_status(idx, CloneStatus.DONE, offer_verify=False)
+        if self._locked_disk_nums.get(idx) != drive.disk_number:
+            self._window.log(
+                f"[Verify] Slot {idx + 1} is not confirmed — click Confirm first."
+            )
+            return
+        worker = self._workers.get(idx)
+        if isinstance(worker, MultiFlashNativeRestoreWorker) and worker.has_retained_locks:
+            self._window.log(
+                f"[Verify] Slot {idx + 1} remains locked — remove it before verification."
+            )
+            return
+        if idx in self._queue or (
+            worker is not None and worker.status == CloneStatus.RUNNING
+        ):
+            self._window.log(f"[Verify] Slot {idx + 1} is cloning or queued.")
+            return
+        verifier = self._verify_workers.get(idx)
+        if verifier is not None and verifier.status == HashStatus.RUNNING:
+            self._window.log(f"[Verify] Slot {idx + 1} is already being verified.")
+            return
+        if idx in self._partition_waiters:
+            self._window.log(f"[Verify] Slot {idx + 1} is waiting for its partition table.")
+            return
+        if not is_disk_removable(drive.disk_number):
+            self._window.log(
+                f"[Verify] Slot {idx + 1} (Disk {drive.disk_number}) is not removable — aborted."
+            )
+            return
         self._start_target_verify(idx)
 
     def _start_target_verify(self, idx: int) -> bool:
+        if self._wsl_bridge_blocks("target verification"):
+            return False
         image = self._window.image_path
         if not image:
             self._verify_failed(idx, "No image selected for target verification.")
@@ -687,13 +948,6 @@ class OdinMApp:
             )
             return False
         if partition_configs:
-            target_partitions = {
-                part.number: part for part in read_mbr_partitions(drive.raw_device_path)
-            }
-            if not target_partitions:
-                self._verify_failed(idx, "Target disk partition table is not readable.")
-                return False
-
             for part_num, cfg in partition_configs:
                 if not (
                     (cfg.get("sha1_enabled") and cfg.get("sha1_value"))
@@ -703,13 +957,22 @@ class OdinMApp:
                         idx, f"No enabled hash values were found for partition {part_num}."
                     )
                     return False
-                target_partition = target_partitions.get(part_num)
-                if target_partition is None:
-                    self._verify_failed(
-                        idx, f"Partition {part_num} was not found on the target disk."
-                    )
-                    return False
-                checks.append((part_num, cfg, target_partition.offset, target_partition.size))
+            self._window.set_slot_verifying(idx)
+            self._window.log(
+                f"[Slot {idx + 1}] Waiting up to 10 seconds for the physical-disk "
+                "partition table before verification."
+            )
+            waiter = PartitionTableWaiter(
+                root=self._root,
+                disk_path=drive.raw_device_path,
+                on_ready=lambda partitions, i=idx, c=partition_configs: (
+                    self._on_target_partitions_ready(i, c, partitions)
+                ),
+                on_failed=lambda reason, i=idx: self._on_target_partitions_failed(i, reason),
+            )
+            self._partition_waiters[idx] = waiter
+            waiter.start()
+            return True
         elif disk_cfg is not None:
             cfg = disk_cfg
             if not (
@@ -742,6 +1005,27 @@ class OdinMApp:
 
         return self._start_target_verify_check(idx, checks, 0)
 
+    def _on_target_partitions_ready(self, idx: int, configs, partitions) -> None:
+        self._partition_waiters.pop(idx, None)
+        target_partitions = {part.number: part for part in partitions}
+        checks = []
+        for part_num, cfg in configs:
+            target = target_partitions.get(part_num)
+            if target is None:
+                self._verify_failed(idx, f"Partition {part_num} was not found on the target disk.")
+                self._drain_queue()
+                return
+            checks.append((part_num, cfg, target.offset, target.size))
+        if not self._start_target_verify_check(idx, checks, 0):
+            self._drain_queue()
+
+    def _on_target_partitions_failed(self, idx: int, reason: str) -> None:
+        self._partition_waiters.pop(idx, None)
+        self._verify_failed(
+            idx, f"Target disk partition table did not become ready: {reason}"
+        )
+        self._drain_queue()
+
     def _start_target_verify_check(
         self, idx: int, checks: list[tuple[int, dict, int, int]], check_index: int
     ) -> bool:
@@ -752,6 +1036,8 @@ class OdinMApp:
 
         part_num, cfg, offset, size = checks[check_index]
         target_label = "flashed disk" if part_num == 0 else f"target partition {part_num}"
+        if check_index == 0:
+            self._window.set_slot_verifying(idx)
         self._window.log(f"[Slot {idx + 1}] Verifying {target_label} hash ({size} bytes)…")
 
         def _on_verify_progress(pct: int, i: int = idx) -> None:
@@ -819,6 +1105,10 @@ class OdinMApp:
             return
         else:
             self._window.log(f"[Slot {idx + 1}] Target verification passed — pull card now.")
+            drive = self._drives[idx]
+            if drive is not None:
+                self._finished_disk_nums.add(drive.disk_number)
+            self._window.set_slot_status(idx, CloneStatus.DONE)
             self._flash_set_status(idx, CloneStatus.DONE)
             self._fix_disk_signature(idx)
         self._drain_queue()
@@ -848,7 +1138,8 @@ class OdinMApp:
 
     def _verify_failed(self, idx: int, message: str):
         self._window.log(f"[Slot {idx + 1}] [Verify] {message}")
-        self._window.set_slot_status(idx, CloneStatus.FAILED)
+        if self._drives[idx] is not None:
+            self._window.set_slot_status(idx, CloneStatus.FAILED)
         self._flash_set_status(idx, CloneStatus.FAILED)
         if self._config.get_stop_on_verify_fail():
             self._window.log("[Verify] Stop-on-fail: halting queued/running clone work.")
@@ -876,52 +1167,29 @@ class OdinMApp:
             self._flash_widget.withdraw()
 
     def _mirror_drives_to_flash(self):
-        """Sync current drive/worker state to the flash widget.
-
-        set_drive()/reset() both reset status to IDLE and clear pct/speed/eta
-        - fine the first time a slot's disk appears, but calling either again
-        for a slot whose disk hasn't actually changed would wipe an active
-        flash's live progress every time ANY other slot's drive-list entry
-        refreshes. Only re-render a slot when its disk_number actually
-        changes; otherwise just let a running worker's real status show.
-        """
-        if self._flash_widget is None or not self._flash_widget.winfo_exists():
-            return
-        for idx in range(NUM_SLOTS):
-            drive = self._drives[idx]
-            disk_num = drive.disk_number if drive is not None else None
-            if self._flash_displayed_disk_nums.get(idx) != disk_num:
-                self._flash_displayed_disk_nums[idx] = disk_num
-                if drive is None:
-                    self._flash_widget.reset(idx)
-                else:
-                    self._flash_widget.set_drive(idx, drive.display)
-            if drive is not None:
-                w = self._workers.get(idx)
-                if w is not None and w.status != CloneStatus.IDLE:
-                    self._flash_widget.set_status(idx, w.status)
+        sync_flash_widget(
+            self._flash_widget, self._drives, self._workers, self._flash_displayed_disk_nums
+        )
 
     # ── flash widget pass-through helpers ─────────────────────────────────────
 
     def _flash_set_drive(self, idx: int, display: str):
-        if self._flash_widget and self._flash_widget.winfo_exists():
-            self._flash_widget.set_drive(idx, display)
+        call_flash_widget(self._flash_widget, "set_drive", idx, display)
 
     def _flash_set_status(self, idx: int, status: CloneStatus):
-        if self._flash_widget and self._flash_widget.winfo_exists():
-            self._flash_widget.set_status(idx, status)
+        call_flash_widget(self._flash_widget, "set_status", idx, status)
 
     def _flash_set_progress(self, idx: int, pct: int):
-        if self._flash_widget and self._flash_widget.winfo_exists():
-            self._flash_widget.set_progress(idx, pct)
+        call_flash_widget(self._flash_widget, "set_progress", idx, pct)
+
+    def _flash_set_phase(self, idx: int, phase: str):
+        call_flash_widget(self._flash_widget, "set_phase", idx, phase)
 
     def _flash_set_speed(self, idx: int, speed: str):
-        if self._flash_widget and self._flash_widget.winfo_exists():
-            self._flash_widget.set_speed(idx, speed)
+        call_flash_widget(self._flash_widget, "set_speed", idx, speed)
 
     def _flash_set_eta(self, idx: int, eta: str):
-        if self._flash_widget and self._flash_widget.winfo_exists():
-            self._flash_widget.set_eta(idx, eta)
+        call_flash_widget(self._flash_widget, "set_eta", idx, eta)
 
     def _mark_pulled(self, idx: int):
         self._window.log(f"[Slot {idx + 1}] Pull acknowledged.")
