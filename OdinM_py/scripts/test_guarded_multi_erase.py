@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
+import struct
 import sys
 import tempfile
 from dataclasses import replace
@@ -66,10 +68,11 @@ def stores(folder):
 
 
 class FakeDisk:
-    def __init__(self, data, write=False):
+    def __init__(self, data, write=False, transfer_limit=524288):
         self.data = data
         self.writable = write
         self.offset = 0
+        self.transfer_limit = transfer_limit
 
     @property
     def size(self):
@@ -78,6 +81,12 @@ class FakeDisk:
     @property
     def sector_size(self):
         return 512
+
+    @property
+    def adapter_max_transfer_bytes(self):
+        if self.transfer_limit is None:
+            raise OSError("synthetic adapter query failed")
+        return self.transfer_limit
 
     def seek(self, offset):
         self.offset = offset
@@ -109,13 +118,13 @@ class FakeLease:
 
 
 def clear_with_fakes(expected, protected, reports, *, inventory=None, cancel=None, data=None,
-                     media=None, media_probe=None):
+                     media=None, media_probe=None, fake_disk_type=FakeDisk):
     data = data if data is not None else bytearray(b"X" * 4096)
     events = []
 
     def factory(_path, write=False):
         events.append("write_open" if write else "read_open")
-        return FakeDisk(data, write=write)
+        return fake_disk_type(data, write=write)
 
     def isolate(_disk, _image, **_kwargs):
         assert _kwargs["allow_fixed"] is True
@@ -558,6 +567,69 @@ def test_windows_sat_identity_uses_only_ata_identify(tmp_path, monkeypatch):
     payload["user_capacity"] = None
     with pytest.raises(EraseError, match="incomplete"):
         identify_cfast_media(reader)
+
+
+def test_adapter_descriptor_reports_maximum_transfer_without_disk_reads():
+    class FakeDevice:
+        def _ioctl(self, code, output, query):
+            assert code == erase_module.pyimager.IOCTL_STORAGE_QUERY_PROPERTY
+            assert struct.unpack_from("<II", query.raw) == (1, 0)
+            descriptor = struct.pack("<IIIII", 32, 32, 524288, 0xFFFFFFFF, 3)
+            ctypes.memmove(output, descriptor, len(descriptor))
+            return True, 32
+
+    maximum = erase_module.pyimager.Win32Disk.adapter_max_transfer_bytes.fget(FakeDevice())
+    assert maximum == 524288
+
+
+def test_cfast_clear_caps_write_and_read_requests_to_adapter_limit():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        reader = disk(model="SanDisk CFast SDDR-299", size_bytes=1 << 20)
+        media = EraseMediaIdentity("CFast 3ME4", "CARD-ONE", "L19325G", 1 << 20)
+        requests = []
+
+        class LimitedDisk(FakeDisk):
+            def write(self, block):
+                requests.append(("write", len(block)))
+                assert len(block) <= self.adapter_max_transfer_bytes
+                return super().write(block)
+
+            def read(self, count):
+                requests.append(("read", count))
+                assert count <= self.adapter_max_transfer_bytes
+                return super().read(count)
+
+        result, _data, _events = clear_with_fakes(
+            reader, protected, reports,
+            inventory=lambda: [disk(0), reader], data=bytearray(b"X" * (1 << 20)),
+            media=media, media_probe=lambda _disk: media, fake_disk_type=LimitedDisk,
+        )
+        assert result.status == "completed_clear"
+        assert requests == [("write", 524288)] * 2 + [("read", 524288)] * 2
+        assert reports.load(result.report_path)["transfer_bytes"] == 524288
+
+
+def test_cfast_clear_fails_before_write_if_adapter_limit_is_unavailable():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        reader = disk(model="SanDisk CFast SDDR-299")
+        media = EraseMediaIdentity("CFast 3ME4", "CARD-ONE", "L19325G", 4096)
+        original = bytearray(b"X" * 4096)
+
+        class NoLimitDisk(FakeDisk):
+            def __init__(self, data, write=False):
+                super().__init__(data, write=write, transfer_limit=None)
+
+        with pytest.raises(EraseError, match="transfer limit") as failure:
+            clear_with_fakes(
+                reader, protected, reports, inventory=lambda: [disk(0), reader],
+                data=original, media=media, media_probe=lambda _disk: media,
+                fake_disk_type=NoLimitDisk,
+            )
+        assert original == b"X" * 4096
+        assert "(report:" in str(failure.value)
+        assert reports.list_reports()[0][1]["status"] == "failed_before_change"
 
 
 def test_cfast_clear_pins_card_and_blocks_swap_before_first_write():

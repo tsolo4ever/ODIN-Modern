@@ -240,7 +240,16 @@ def run_clear(
                 sector = target.sector_size
                 if sector <= 0 or target.size % sector:
                     raise EraseError("target capacity is not sector-aligned")
-                chunk_size = max(sector, CHUNK_BYTES // sector * sector)
+                try:
+                    adapter_limit = target.adapter_max_transfer_bytes
+                except (AttributeError, OSError) as exc:
+                    if is_cfast_reader(current):
+                        raise EraseError("CFast adapter transfer limit cannot be verified") from exc
+                    adapter_limit = CHUNK_BYTES
+                if not isinstance(adapter_limit, int) or adapter_limit < sector:
+                    raise EraseError("storage adapter transfer limit is smaller than a sector")
+                chunk_size = min(CHUNK_BYTES, adapter_limit) // sector * sector
+                report["transfer_bytes"] = chunk_size
                 zeros = bytes(chunk_size)
                 target.seek(0)
                 while report["bytes_written"] < target.size:
@@ -272,7 +281,7 @@ def run_clear(
                     while report["bytes_verified"] < target.size:
                         if should_cancel():
                             break
-                        count = min(CHUNK_BYTES, target.size - report["bytes_verified"])
+                        count = min(chunk_size, target.size - report["bytes_verified"])
                         block = target.read(count)
                         if len(block) != count or any(block):
                             raise EraseError("target read-back mismatch", target_may_be_changed=True)
@@ -290,8 +299,11 @@ def run_clear(
         report["status"] = "partial_or_unknown" if write_attempted else "failed_before_change"
         report["detail"] = f"{type(exc).__name__}: {exc}"
         report["completed_utc"] = _utc_now()
-        reports.save(expected, report)
-        raise EraseError(report["detail"], target_may_be_changed=write_attempted) from exc
+        report_path = reports.save(expected, report)
+        raise EraseError(
+            f"{report['detail']} (report: {report_path})",
+            target_may_be_changed=write_attempted,
+        ) from exc
     finally:
         if lease is not None:
             lease.close()

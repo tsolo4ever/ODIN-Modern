@@ -130,6 +130,20 @@ class Win32Disk:
         return bps if bps in (512, 1024, 2048, 4096) else 512
 
     @property
+    def adapter_max_transfer_bytes(self) -> int:
+        query = ctypes.create_string_buffer(struct.pack("<III", 1, 0, 0))
+        buf = ctypes.create_string_buffer(64)
+        ok, count = self._ioctl(IOCTL_STORAGE_QUERY_PROPERTY, buf, query)
+        if not ok:
+            raise _err("storage adapter transfer limit query failed")
+        if count < 20:
+            raise OSError("storage adapter transfer limit is incomplete")
+        _version, size, maximum, _pages, _alignment = struct.unpack_from("<IIIII", buf.raw)
+        if size < 20 or maximum <= 0:
+            raise OSError("storage adapter transfer limit is invalid")
+        return maximum
+
+    @property
     def media_type(self) -> int:
         buf = ctypes.create_string_buffer(64)
         ok, _ = self._ioctl(IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, buf)
