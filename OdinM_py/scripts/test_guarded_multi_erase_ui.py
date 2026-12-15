@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import sys
+import json
+import uuid
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -75,6 +78,118 @@ def test_protected_target_excluded_and_purge_cannot_start(root, tmp_path, monkey
         assert all(str(row._btn.cget("state")) == "disabled" for row in panel._slots)
         panel._start_all()
         assert not panel._queue and not panel._workers
+    finally:
+        panel.destroy()
+
+
+def test_connected_destroy_requires_completed_clear(root, tmp_path):
+    panel = frame(root, tmp_path)
+    try:
+        panel._operator_var.set("Synthetic operator")
+        panel._level_var.set("Destroy")
+        panel._on_level_change()
+        assert all(str(row._btn.cget("state")) == "disabled" for row in panel._slots)
+        panel._start_all()
+        assert not panel._queue and not panel._workers
+        assert not list(panel._reports.root.glob("*.json"))
+    finally:
+        panel.destroy()
+
+
+def test_cfast_reader_is_excluded_without_card_identity(root, tmp_path):
+    panel = frame(root, tmp_path)
+    try:
+        panel._clear_slots()
+        reader = disk(2)
+        reader = DiskIdentity(**{**asdict(reader), "model": "SanDisk CFast SDDR-299"})
+        panel._show_targets([EligibilityDecision(reader, True)])
+        assert not panel._disks
+        assert "reader identity" in panel._log_box.get("1.0", "end")
+    finally:
+        panel.destroy()
+
+
+def test_saved_clear_reenables_destroy_after_target_refresh(root, tmp_path, monkeypatch):
+    panel = frame(root, tmp_path)
+    try:
+        target = panel._disks[0]
+        identity = asdict(target)
+        identity["stable_key"] = target.stable_key
+        identity["descriptor_key"] = target.descriptor_key
+        clear = {
+            "schema_version": 1, "attempt_id": str(uuid.uuid4()),
+            "started_utc": "2026-12-15T08:00:00+00:00",
+            "completed_utc": "2026-12-15T08:01:00+00:00",
+            "level": "Clear", "status": "completed_clear", "target": identity,
+            "bytes_written": target.size_bytes, "bytes_verified": target.size_bytes,
+        }
+        path = panel._reports.save(target, clear)
+        panel._clear_slots()
+        panel._show_targets([EligibilityDecision(target, True)])
+        panel._operator_var.set("Synthetic operator")
+        panel._level_var.set("Destroy")
+        panel._on_level_change()
+        assert str(panel._slots[0]._btn.cget("state")) == "normal"
+        monkeypatch.setattr(erase_ui.simpledialog, "askstring", lambda *_a, **_k: "2")
+        assert panel._authorize(0)[4] == path
+        panel._open_health_review(path)
+        assert panel._health_window.winfo_exists()
+    finally:
+        panel.destroy()
+
+
+def test_unattached_destruction_record_survives_without_disk(root, tmp_path, monkeypatch):
+    panel = frame(root, tmp_path)
+    try:
+        panel._operator_var.set("Synthetic operator")
+        monkeypatch.setattr(erase_ui.messagebox, "askyesno", lambda *_a, **_k: True)
+        panel._open_records()
+        panel._unattached_fields["description"].set("Loose flash chip")
+        panel._unattached_fields["identifier"].set("asset-42")
+        panel._unattached_fields["reason"].set("No usable computer interface")
+        panel._prepare_unattached()
+        assert len(panel._record_rows) == 1
+        path, pending = next(iter(panel._record_rows.values()))
+        assert pending["clear_before_destroy"]["status"] == "not_performed"
+        panel._clear_slots()
+        panel._destroy_fields["method"].set("Fragmented into pieces")
+        panel._destroy_fields["performed_by"].set("Synthetic operator")
+        panel._destroy_fields["performed_at"].set("2026-12-15T04:00:00-06:00")
+        panel._destroy_fields["location"].set("Workshop")
+        panel._destroy_fields["evidence"].set("photo-42")
+        panel._destroy_fields["media_identity"].set("Test loose flash chip asset-42")
+        panel._procedure_text.insert("1.0", "Operator-entered procedure for test media")
+        panel._attest_selected_record()
+        assert json.loads(path.read_text(encoding="utf-8"))["status"] == "operator_attested_destroyed"
+    finally:
+        panel.destroy()
+
+
+def test_failed_clear_exception_is_linked_in_records_ui(root, tmp_path, monkeypatch):
+    panel = frame(root, tmp_path)
+    try:
+        target = panel._disks[0]
+        identity = asdict(target)
+        identity["stable_key"] = target.stable_key
+        identity["descriptor_key"] = target.descriptor_key
+        failed = {
+            "schema_version": 1, "attempt_id": str(uuid.uuid4()),
+            "started_utc": "2026-12-15T08:00:00+00:00",
+            "completed_utc": "2026-12-15T08:01:00+00:00",
+            "level": "Clear", "status": "partial_or_unverified", "target": identity,
+            "bytes_written": 512, "bytes_verified": 0,
+        }
+        path = panel._reports.save(target, failed)
+        panel._operator_var.set("Synthetic operator")
+        monkeypatch.setattr(erase_ui.simpledialog, "askstring", lambda *_a, **_k: "Card disconnects")
+        monkeypatch.setattr(erase_ui.messagebox, "askyesno", lambda *_a, **_k: True)
+        panel._open_records(path)
+        panel._prepare_failed_clear()
+        pending = [item for _path, item in panel._record_rows.values()
+                   if item["level"] == "Destroy"]
+        assert len(pending) == 1
+        assert pending[0]["clear_before_destroy"]["status"] == "failed_clear"
+        assert pending[0]["clear_before_destroy"]["attempt_id"] == failed["attempt_id"]
     finally:
         panel.destroy()
 

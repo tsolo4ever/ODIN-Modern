@@ -19,6 +19,9 @@ from erase_worker import (  # noqa: E402
     EraseError,
     attest_destroy,
     prepare_destroy,
+    prepare_failed_clear_destroy,
+    prepare_unattached_destroy,
+    record_clear_health_review,
     revalidate_erase_target,
     run_clear,
 )
@@ -27,6 +30,11 @@ from guarded_flash_safety import (  # noqa: E402
     ProtectedHardwareStore,
     ProtectedRecord,
 )
+
+ATTEST_EXTRA = {
+    "media_identity": "Test Synthetic Disk SERIAL-3",
+    "procedure_text": "Operator-entered procedure for test media",
+}
 
 
 def disk(number=3, **updates):
@@ -251,19 +259,180 @@ def test_cancel_after_write_is_never_reported_as_complete():
 def test_destroy_requires_separate_operator_attestation():
     with tempfile.TemporaryDirectory() as folder:
         protected, reports = stores(folder)
+        with pytest.raises(EraseError, match="completed Clear"):
+            prepare_destroy(
+                disk(), protected, reports, confirmed_disk_number=3,
+                operator="Operator One", continuity_confirmed=True,
+                inventory_provider=lambda: [disk(0), disk()],
+            )
+        cleared, _data, _events = clear_with_fakes(disk(), protected, reports)
         result = prepare_destroy(
             disk(), protected, reports, confirmed_disk_number=3,
-            operator="Operator One", inventory_provider=lambda: [disk(0), disk()],
+            operator="Operator One", clear_report_path=cleared.report_path,
+            continuity_confirmed=True,
+            inventory_provider=lambda: [disk(0), disk()],
         )
         assert result.status == "pending_physical_destruction"
+        pending = reports.load(result.report_path)
+        assert pending["clear_before_destroy"]["attempt_id"] == reports.load(
+            cleared.report_path,
+        )["attempt_id"]
         with pytest.raises(EraseError, match="evidence"):
             attest_destroy(disk(), reports, result.report_path,
-                           operator="Operator One", evidence="")
+                           operator="Operator One", evidence="", performed_by="Operator One",
+                           method="Fragmented into pieces",
+                           location="Workshop", performed_at="2026-12-15T04:00:00-06:00",
+                           **ATTEST_EXTRA)
         completed = attest_destroy(
             disk(), reports, result.report_path, operator="Operator One",
-            evidence="disposal-reference-123",
+            evidence="disposal-reference-123", method="Fragmented into pieces",
+            performed_by="Operator One",
+            location="Workshop", performed_at="2026-12-15T04:00:00-06:00",
+            **ATTEST_EXTRA,
         )
         assert completed.status == "operator_attested_destroyed"
+        assert reports.load(completed.report_path)["destruction"]["method"] == "Fragmented into pieces"
         with pytest.raises(EraseError, match="pending"):
             attest_destroy(disk(), reports, result.report_path,
-                           operator="Operator One", evidence="again")
+                           operator="Operator One", evidence="again", method="Fragmented into pieces",
+                           performed_by="Operator One", location="Workshop",
+                           performed_at="2026-12-15T04:00:00-06:00", **ATTEST_EXTRA)
+
+
+def test_unattached_media_records_clear_exception_without_claiming_clear():
+    with tempfile.TemporaryDirectory() as folder:
+        _protected, reports = stores(folder)
+        pending = prepare_unattached_destroy(
+            reports, operator="Operator One", description="Loose NAND chip",
+            identifier="asset-42", clear_exception="No computer interface remains",
+        )
+        record = reports.load(pending.report_path)
+        assert record["clear_before_destroy"]["status"] == "not_performed"
+        assert record["status"] == "pending_physical_destruction"
+        with pytest.raises(EraseError, match="time"):
+            attest_destroy(
+                None, reports, pending.report_path, operator="Operator One",
+                evidence="photo-reference-42", method="Fragmented into pieces",
+                performed_by="Operator One", location="Workshop",
+                performed_at="2099-01-01T04:00:00-06:00", **ATTEST_EXTRA,
+            )
+        completed = attest_destroy(
+            None, reports, pending.report_path, operator="Operator One",
+            evidence="photo-reference-42", method="Fragmented into pieces",
+            performed_by="Operator One", location="Workshop",
+            performed_at="2026-12-15T04:00:00-06:00", **ATTEST_EXTRA,
+        )
+        assert completed.status == "operator_attested_destroyed"
+        assert reports.load(completed.report_path)["clear_before_destroy"]["status"] == "not_performed"
+
+
+def test_destroy_rejects_clear_report_from_another_disk_or_partial_attempt():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        other = disk(4)
+        clear_other, _data, _events = clear_with_fakes(
+            other, protected, reports, inventory=lambda: [disk(0), other],
+        )
+        with pytest.raises(EraseError, match="different disk"):
+            prepare_destroy(
+                disk(), protected, reports, confirmed_disk_number=3,
+                operator="Operator One", clear_report_path=clear_other.report_path,
+                continuity_confirmed=True,
+                inventory_provider=lambda: [disk(0), disk()],
+            )
+        checks = iter([False, False, True, True])
+        partial, _data, _events = clear_with_fakes(
+            disk(), protected, reports, cancel=lambda: next(checks, True),
+        )
+        with pytest.raises(EraseError, match="incomplete"):
+            prepare_destroy(
+                disk(), protected, reports, confirmed_disk_number=3,
+                operator="Operator One", clear_report_path=partial.report_path,
+                continuity_confirmed=True,
+                inventory_provider=lambda: [disk(0), disk()],
+            )
+
+
+def test_destroy_rechecks_protection_even_with_completed_clear():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        cleared, _data, _events = clear_with_fakes(disk(), protected, reports)
+        blocked = disk(system_reasons=("Windows boot disk",))
+        with pytest.raises(EraseError, match="excluded"):
+            prepare_destroy(
+                disk(), protected, reports, confirmed_disk_number=3,
+                operator="Operator One", clear_report_path=cleared.report_path,
+                continuity_confirmed=True,
+                inventory_provider=lambda: [disk(0), blocked],
+            )
+
+
+def test_failed_clear_exception_remains_explicit_through_destruction():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        checks = iter([False, False, True, True])
+        partial, _data, _events = clear_with_fakes(
+            disk(), protected, reports, cancel=lambda: next(checks, True),
+        )
+        pending = prepare_failed_clear_destroy(
+            reports, operator="Operator One", clear_report_path=partial.report_path,
+            exception_reason="Media repeatedly disconnects during Clear",
+        )
+        record = reports.load(pending.report_path)
+        assert record["clear_before_destroy"]["status"] == "failed_clear"
+        assert record["clear_before_destroy"]["original_status"] == "partial_or_unverified"
+        completed = attest_destroy(
+            disk(), reports, pending.report_path, operator="Operator One",
+            evidence="photo-43", method="Fragmented into pieces",
+            performed_by="Operator One", location="Workshop",
+            performed_at="2026-12-15T04:00:00-06:00", **ATTEST_EXTRA,
+        )
+        assert completed.status == "operator_attested_destroyed"
+        assert reports.load(completed.report_path)["clear_before_destroy"]["status"] == "failed_clear"
+        cleared, _data, _events = clear_with_fakes(disk(), protected, reports)
+        with pytest.raises(EraseError, match="not a failed Clear"):
+            prepare_failed_clear_destroy(
+                reports, operator="Operator One", clear_report_path=cleared.report_path,
+                exception_reason="No failure",
+            )
+
+
+def test_crystaldiskinfo_review_is_advisory_and_does_not_change_clear():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        cleared, _data, _events = clear_with_fakes(disk(), protected, reports)
+        with pytest.raises(EraseError, match="match"):
+            record_clear_health_review(
+                reports, cleared.report_path, operator="Operator One",
+                observed_identity="Synthetic Disk SERIAL-3", health_status="Good",
+                reallocated_raw="000000000000", evidence_reference="screenshot-1",
+                identity_match_attested=False,
+            )
+        good = record_clear_health_review(
+            reports, cleared.report_path, operator="Operator One",
+            observed_identity="Synthetic Disk SERIAL-3", health_status="Good",
+            reallocated_raw="000000000000", evidence_reference="screenshot-1",
+            identity_match_attested=True,
+        )
+        assert good["recommendation"] == "no_reported_health_trigger"
+        caution = record_clear_health_review(
+            reports, cleared.report_path, operator="Operator One",
+            observed_identity="Synthetic Disk SERIAL-3", health_status="Caution",
+            reallocated_raw="000000000001", evidence_reference="screenshot-2",
+            identity_match_attested=True,
+        )
+        assert caution["recommendation"] == "destroy_recommended_for_health_review"
+        report = reports.load(cleared.report_path)
+        assert report["status"] == "completed_clear"
+        assert len(report["health_reviews"]) == 2
+
+
+def test_known_cfast_reader_cannot_clear_by_reader_identity_alone():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        reader = disk(model="SanDisk CFast SDDR-299")
+        with pytest.raises(EraseError, match="reader identity"):
+            clear_with_fakes(
+                reader, protected, reports, inventory=lambda: [disk(0), reader],
+            )
+        assert not list(reports.root.glob("*.json"))

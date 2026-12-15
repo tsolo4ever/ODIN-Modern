@@ -3,19 +3,18 @@
 from __future__ import annotations
 
 import ctypes
-import json
 import os
 import threading
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 from confirmed_disk import _identity, isolate_disk
-from erase_report import EraseReportStore
+from erase_report import EraseReportError, EraseReportStore
 from guarded_flash_safety import (
     DiskIdentity,
     ProtectedHardwareStore,
@@ -54,6 +53,12 @@ def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def erase_media_identity_issue(disk: DiskIdentity) -> str:
+    if "cfast sddr-299" in disk.model.casefold():
+        return "SanDisk CFast reader identity does not uniquely identify the inserted card"
+    return ""
+
+
 def revalidate_erase_target(
     expected: DiskIdentity,
     store: ProtectedHardwareStore,
@@ -73,6 +78,9 @@ def revalidate_erase_target(
         raise EraseError("selected disk is excluded: " + "; ".join(decision.reasons))
     if _identity(decision.disk) != _identity(expected):
         raise EraseError("selected disk identity or classification changed")
+    media_issue = erase_media_identity_issue(decision.disk)
+    if media_issue:
+        raise EraseError(media_issue)
     return decision.disk
 
 
@@ -223,53 +231,267 @@ def prepare_destroy(
     *,
     confirmed_disk_number: int,
     operator: str,
+    clear_report_path: Path | None = None,
+    continuity_confirmed: bool = False,
     inventory_provider: Callable[[], list[DiskIdentity]] = query_windows_storage_inventory,
 ) -> EraseResult:
     if confirmed_disk_number != expected.disk_number or not operator.strip():
         raise EraseError("disk-number confirmation and operator name are required")
+    if not continuity_confirmed:
+        raise EraseError("operator must confirm the disk was not reused after Clear")
     current = revalidate_erase_target(expected, store, inventory_provider=inventory_provider)
+    clear = verified_clear_report(current, reports, clear_report_path)
     report = _new_report(current, EraseLevel.DESTROY, operator)
     report["status"] = "pending_physical_destruction"
-    report["detail"] = "Media was identified and authorized; physical destruction is not yet evidenced."
+    clear["no_reuse_since_clear_attested_by"] = operator.strip()
+    clear["continuity_attested_utc"] = _utc_now()
+    report["clear_before_destroy"] = clear
+    report["detail"] = "Verified Clear is linked; physical destruction is not yet evidenced."
     path = reports.save(current, report)
     return EraseResult(EraseLevel.DESTROY, report["status"], 0, 0, path)
 
 
+def verified_clear_report(
+    disk: DiskIdentity, reports: EraseReportStore, path: Path | None,
+) -> dict[str, Any]:
+    if path is None:
+        raise EraseError("a completed Clear report is required before connected-media Destroy")
+    try:
+        clear = reports.load(path)
+    except EraseReportError as exc:
+        raise EraseError(f"cannot validate Clear report: {exc}") from exc
+    target = clear.get("target", {})
+    if (not isinstance(target, dict)
+            or clear.get("level") != EraseLevel.CLEAR.value
+            or clear.get("status") != "completed_clear"
+            or not clear.get("completed_utc")
+            or target.get("stable_key") != disk.stable_key
+            or target.get("descriptor_key") != disk.descriptor_key
+            or target.get("disk_number") != disk.disk_number
+            or target.get("size_bytes") != disk.size_bytes
+            or clear.get("bytes_written") != disk.size_bytes
+            or clear.get("bytes_verified") != disk.size_bytes):
+        raise EraseError("Clear report is incomplete or belongs to a different disk")
+    return {
+        "status": "completed_clear", "attempt_id": clear["attempt_id"],
+        "report_path": str(path.resolve()), "completed_utc": clear["completed_utc"],
+        "bytes_verified": clear["bytes_verified"],
+    }
+
+
+def prepare_unattached_destroy(
+    reports: EraseReportStore, *, operator: str, description: str,
+    identifier: str, clear_exception: str,
+) -> EraseResult:
+    if not all(value.strip() for value in (operator, description, identifier, clear_exception)):
+        raise EraseError("operator, media description, identifier, and Clear exception are required")
+    report = {
+        "schema_version": 1, "attempt_id": str(uuid.uuid4()),
+        "started_utc": _utc_now(), "completed_utc": None,
+        "operator": operator.strip(), "level": EraseLevel.DESTROY.value,
+        "target": {"kind": "unattached_media", "description": description.strip(),
+                   "identifier": identifier.strip()},
+        "method": "pending", "status": "pending_physical_destruction",
+        "clear_before_destroy": {"status": "not_performed", "reason": clear_exception.strip()},
+        "bytes_written": 0, "bytes_verified": 0,
+        "detail": "Clear exception recorded; physical destruction is not yet evidenced.",
+    }
+    path = reports.save_unattached(report)
+    return EraseResult(EraseLevel.DESTROY, report["status"], 0, 0, path)
+
+
+FAILED_CLEAR_STATUSES = frozenset({
+    "failed_before_change", "partial_or_unknown", "partial_or_unverified",
+})
+
+
+def failed_clear_report(
+    reports: EraseReportStore, path: Path,
+) -> tuple[DiskIdentity, dict[str, Any]]:
+    try:
+        report = reports.load(path)
+    except EraseReportError as exc:
+        raise EraseError(f"cannot read failed Clear report: {exc}") from exc
+    target = report.get("target")
+    if (report.get("level") != EraseLevel.CLEAR.value
+            or report.get("status") not in FAILED_CLEAR_STATUSES
+            or not isinstance(target, dict)):
+        raise EraseError("selected report is not a failed Clear attempt")
+    try:
+        disk = DiskIdentity(**{
+            key: value for key, value in target.items()
+            if key in DiskIdentity.__dataclass_fields__
+        })
+    except (TypeError, ValueError) as exc:
+        raise EraseError("failed Clear report has invalid target identity") from exc
+    if (not disk.stable_key or disk.system_reasons or not disk.classification_complete
+            or target.get("stable_key") != disk.stable_key
+            or target.get("descriptor_key") != disk.descriptor_key):
+        raise EraseError("failed Clear report target identity is incomplete or protected")
+    return disk, report
+
+
+def record_clear_health_review(
+    reports: EraseReportStore, clear_report_path: Path, *, operator: str,
+    observed_identity: str, health_status: str, reallocated_raw: str,
+    evidence_reference: str, identity_match_attested: bool, notes: str = "",
+) -> dict[str, Any]:
+    if not all(value.strip() for value in (operator, observed_identity, evidence_reference)):
+        raise EraseError("operator, observed drive identity, and CrystalDiskInfo reference are required")
+    if health_status not in {"Good", "Caution", "Bad", "Unknown"}:
+        raise EraseError("CrystalDiskInfo health must be Good, Caution, Bad, or Unknown")
+    if not identity_match_attested:
+        raise EraseError("operator must match the CrystalDiskInfo drive to this Clear report")
+    raw = reallocated_raw.strip().removeprefix("0x")
+    if raw and (len(raw) > 16 or any(character not in "0123456789abcdefABCDEF" for character in raw)):
+        raise EraseError("SMART 05 raw value must be hexadecimal")
+    try:
+        report = reports.load(clear_report_path)
+    except EraseReportError as exc:
+        raise EraseError(f"cannot read Clear report: {exc}") from exc
+    target = report.get("target")
+    if report.get("level") != EraseLevel.CLEAR.value or not isinstance(target, dict):
+        raise EraseError("selected record is not a Clear report")
+    try:
+        disk = DiskIdentity(**{
+            key: value for key, value in target.items()
+            if key in DiskIdentity.__dataclass_fields__
+        })
+    except (TypeError, ValueError) as exc:
+        raise EraseError("Clear report has invalid target identity") from exc
+    if (not disk.stable_key or target.get("stable_key") != disk.stable_key
+            or target.get("descriptor_key") != disk.descriptor_key):
+        raise EraseError("Clear report target identity is incomplete")
+    if health_status in {"Caution", "Bad"} or (raw and int(raw, 16) > 0):
+        recommendation = "destroy_recommended_for_health_review"
+    elif health_status == "Good" and raw:
+        recommendation = "no_reported_health_trigger"
+    else:
+        recommendation = "health_inconclusive"
+    review = {
+        "source": "operator-entered CrystalDiskInfo result",
+        "reviewed_utc": _utc_now(), "operator": operator.strip(),
+        "observed_identity": observed_identity.strip(),
+        "identity_match_attested": True,
+        "health_status": health_status,
+        "smart_05_raw_hex": raw.upper() if raw else None,
+        "evidence_reference": evidence_reference.strip(), "notes": notes.strip(),
+        "recommendation": recommendation,
+        "sanitization_level_unchanged": True,
+    }
+    report.setdefault("health_reviews", []).append(review)
+    reports.save(disk, report)
+    return review
+
+
+def prepare_failed_clear_destroy(
+    reports: EraseReportStore, *, operator: str, clear_report_path: Path,
+    exception_reason: str,
+) -> EraseResult:
+    if not operator.strip() or not exception_reason.strip():
+        raise EraseError("operator and failed-Clear exception reason are required")
+    disk, failed = failed_clear_report(reports, clear_report_path)
+    report = _new_report(disk, EraseLevel.DESTROY, operator)
+    report["status"] = "pending_physical_destruction"
+    report["clear_before_destroy"] = {
+        "status": "failed_clear", "attempt_id": failed["attempt_id"],
+        "report_path": str(clear_report_path.resolve()),
+        "original_status": failed["status"], "reason": exception_reason.strip(),
+    }
+    report["detail"] = "Failed Clear linked as an exception; physical destruction is not yet evidenced."
+    path = reports.save(disk, report)
+    return EraseResult(EraseLevel.DESTROY, report["status"], 0, 0, path)
+
+
 def attest_destroy(
-    disk: DiskIdentity,
+    disk: DiskIdentity | None,
     reports: EraseReportStore,
     report_path: Path,
     *,
     operator: str,
     evidence: str,
+    method: str,
+    performed_by: str,
+    location: str,
+    performed_at: str,
+    media_identity: str,
+    procedure_text: str,
+    procedure_source: str = "",
 ) -> EraseResult:
-    if not operator.strip() or not evidence.strip():
-        raise EraseError("operator and physical-destruction evidence are required")
-    reports.ensure_safe(disk)
-    if report_path.parent.resolve() != reports.root.resolve():
-        raise EraseError("destruction report is outside the report directory")
+    if not all(value.strip() for value in (
+        operator, evidence, method, performed_by, location, performed_at,
+        media_identity, procedure_text,
+    )):
+        raise EraseError("operator, physical media identity, procedure, method, performer, time, location, and evidence are required")
     try:
-        report = json.loads(report_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        when = datetime.fromisoformat(performed_at.strip())
+        if when.tzinfo is None or when.utcoffset() is None:
+            raise ValueError("timezone required")
+        if when > datetime.now(UTC) + timedelta(minutes=5):
+            raise ValueError("future time")
+    except ValueError as exc:
+        raise EraseError("destruction time must be ISO 8601 with a timezone") from exc
+    try:
+        report = reports.load(report_path)
+    except EraseReportError as exc:
         raise EraseError(f"cannot read pending destruction record: {exc}") from exc
-    if (report.get("level") != EraseLevel.DESTROY.value
-            or report.get("status") != "pending_physical_destruction"
-            or report.get("target", {}).get("stable_key") != disk.stable_key
-            or report.get("target", {}).get("descriptor_key") != disk.descriptor_key
-            or report.get("target", {}).get("disk_number") != disk.disk_number):
+    target = report.get("target", {})
+    if (not isinstance(target, dict)
+            or report.get("level") != EraseLevel.DESTROY.value
+            or report.get("status") != "pending_physical_destruction"):
         raise EraseError("pending destruction record does not match this target")
+    if disk is None:
+        clear = report.get("clear_before_destroy", {})
+        if (target.get("kind") != "unattached_media" or not target.get("identifier")
+                or not isinstance(clear, dict) or clear.get("status") != "not_performed"
+                or not clear.get("reason")):
+            raise EraseError("pending destruction record is not unattached media")
+    else:
+        if (target.get("stable_key") != disk.stable_key
+                or target.get("descriptor_key") != disk.descriptor_key
+                or target.get("disk_number") != disk.disk_number):
+            raise EraseError("pending destruction record does not match this target")
+        clear = report.get("clear_before_destroy", {})
+        if not isinstance(clear, dict):
+            raise EraseError("connected-media destruction record has no Clear outcome")
+        if clear.get("status") == "completed_clear":
+            if (not clear.get("no_reuse_since_clear_attested_by")
+                    or not clear.get("continuity_attested_utc")):
+                raise EraseError("connected-media destruction record has no Clear continuity")
+            verified = verified_clear_report(disk, reports, Path(clear.get("report_path", "")))
+            if verified["attempt_id"] != clear.get("attempt_id"):
+                raise EraseError("linked Clear report changed")
+        elif clear.get("status") == "failed_clear":
+            failed_disk, failed = failed_clear_report(reports, Path(clear.get("report_path", "")))
+            if (not clear.get("reason") or failed_disk.stable_key != disk.stable_key
+                    or failed_disk.descriptor_key != disk.descriptor_key
+                    or failed["attempt_id"] != clear.get("attempt_id")):
+                raise EraseError("linked failed-Clear exception is invalid")
+        else:
+            raise EraseError("connected-media destruction record has no Clear outcome")
     report["status"] = "operator_attested_destroyed"
+    report["method"] = method.strip()
     report["completed_utc"] = _utc_now()
     report["attested_by"] = operator.strip()
     report["evidence_reference"] = evidence.strip()
+    report["destruction"] = {
+        "method": method.strip(), "performed_by": performed_by.strip(),
+        "location": location.strip(), "performed_at": when.isoformat(),
+        "attested_utc": report["completed_utc"],
+        "physical_media_identity": media_identity.strip(),
+        "procedure_text": procedure_text.strip(),
+        "procedure_source": procedure_source.strip() or None,
+        "procedure_status": "operator_entered_unverified" if not procedure_source.strip()
+        else "operator_entered_with_reference",
+    }
     report["detail"] = "Physical destruction was attested by the operator; the app did not perform it."
-    path = reports.save(disk, report)
+    path = reports.save(disk, report) if disk is not None else reports.save_unattached(report)
     return EraseResult(EraseLevel.DESTROY, report["status"], 0, 0, path)
 
 
 class EraseWorker:
     def __init__(self, root, disk, store, reports, level, operator, confirmed_disk_number,
-                 on_progress, on_done):
+                 on_progress, on_done, clear_report_path=None):
         self.root = root
         self.disk = disk
         self.store = store
@@ -277,6 +499,7 @@ class EraseWorker:
         self.level = level
         self.operator = operator
         self.confirmed_disk_number = confirmed_disk_number
+        self.clear_report_path = clear_report_path
         self.on_progress = on_progress
         self.on_done = on_done
         self.cancel = threading.Event()
@@ -314,6 +537,8 @@ class EraseWorker:
                 self.result = prepare_destroy(
                     self.disk, self.store, self.reports,
                     confirmed_disk_number=self.confirmed_disk_number, operator=self.operator,
+                    clear_report_path=self.clear_report_path,
+                    continuity_confirmed=True,
                 )
             else:
                 raise EraseError(

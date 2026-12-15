@@ -14,7 +14,11 @@ from ttkbootstrap.constants import DISABLED, END, EW, NORMAL, NSEW, W
 
 from clone_worker import CloneStatus
 from erase_report import EraseReportStore
-from erase_worker import EraseLevel, EraseWorker, attest_destroy
+from erase_worker import (
+    EraseError, EraseLevel, EraseWorker, attest_destroy, erase_media_identity_issue,
+    prepare_failed_clear_destroy,
+    prepare_unattached_destroy, record_clear_health_review, verified_clear_report,
+)
 from guarded_flash_safety import (
     DiskIdentity,
     ProtectedHardwareStore,
@@ -42,9 +46,11 @@ class GuardedMultiEraseFrame(ttk.Frame):
         self._disks: list[DiskIdentity] = []
         self._slots: list[SlotWidget] = []
         self._workers: dict[int, EraseWorker] = {}
-        self._queue: list[tuple[int, EraseLevel, str, int]] = []
+        self._queue: list[tuple[int, EraseLevel, str, int, Path | None]] = []
         self._reports_by_slot: dict[tuple[int, EraseLevel], Path] = {}
         self._destroyed_slots: set[int] = set()
+        self._records_window: tk.Toplevel | None = None
+        self._health_window: tk.Toplevel | None = None
         self._build()
 
     @property
@@ -63,6 +69,12 @@ class GuardedMultiEraseFrame(ttk.Frame):
     def deactivate(self) -> None:
         if self.busy:
             raise RuntimeError("guarded erase work is still active")
+        if self._records_window is not None and self._records_window.winfo_exists():
+            self._records_window.destroy()
+        self._records_window = None
+        if self._health_window is not None and self._health_window.winfo_exists():
+            self._health_window.destroy()
+        self._health_window = None
         self._active = False
         self._clear_slots()
         self._reports_by_slot.clear()
@@ -124,9 +136,11 @@ class GuardedMultiEraseFrame(ttk.Frame):
             command=self.refresh_targets,
         )
         self._refresh_button.grid(row=0, column=6, padx=(4, 8))
+        ttk.Button(controls, text="Destruction Records", bootstyle="info-outline",
+                   command=self._open_records).grid(row=0, column=7, padx=(0, 8))
         self._level_detail = ttk.StringVar()
         ttk.Label(controls, textvariable=self._level_detail, wraplength=900).grid(
-            row=1, column=0, columnspan=7, sticky=W, padx=8, pady=(0, 6),
+            row=1, column=0, columnspan=8, sticky=W, padx=8, pady=(0, 6),
         )
 
         slots_frame = ttk.LabelFrame(self, text="Eligible Physical Drives")
@@ -257,13 +271,44 @@ class GuardedMultiEraseFrame(ttk.Frame):
         self._destroyed_slots.clear()
 
     def _show_targets(self, result: object) -> None:
+        saved = []
+        try:
+            if self._reports is None:
+                self._reports = EraseReportStore()
+            saved = self._reports.list_reports()
+        except Exception as exc:
+            self._log(f"[Records] Saved report lookup unavailable: {exc}")
         for decision in result:
             if not decision.eligible:
                 self._log(f"[Target] EXCLUDED {decision.disk.description}: "
                           + "; ".join(decision.reasons))
                 continue
+            media_issue = erase_media_identity_issue(decision.disk)
+            if media_issue:
+                self._log(f"[Target] EXCLUDED {decision.disk.description}: {media_issue}")
+                continue
             idx = len(self._disks)
             self._disks.append(decision.disk)
+            for path, report in saved:
+                target = report.get("target")
+                if not isinstance(target, dict):
+                    continue
+                if report.get("level") == EraseLevel.CLEAR.value:
+                    try:
+                        verified_clear_report(decision.disk, self._reports, path)
+                    except EraseError:
+                        continue
+                    self._reports_by_slot.setdefault((idx, EraseLevel.CLEAR), path)
+                elif (report.get("level") == EraseLevel.DESTROY.value
+                      and target.get("stable_key") == decision.disk.stable_key
+                      and target.get("descriptor_key") == decision.disk.descriptor_key
+                      and target.get("disk_number") == decision.disk.disk_number
+                      and report.get("status") in (
+                          "pending_physical_destruction", "operator_attested_destroyed",
+                      )):
+                    self._reports_by_slot.setdefault((idx, EraseLevel.DESTROY), path)
+                    if report["status"] == "operator_attested_destroyed":
+                        self._destroyed_slots.add(idx)
             row = SlotWidget(
                 self._slots_frame, slot_index=idx,
                 on_start=self._start_slot, on_stop=self._stop_slot,
@@ -281,7 +326,7 @@ class GuardedMultiEraseFrame(ttk.Frame):
         detail = {
             EraseLevel.CLEAR: "One zero overwrite and full read-back of addressable bytes. Flash spare cells are not covered.",
             EraseLevel.PURGE: "Visible for planning; no validated device-native backend is available yet. Start is disabled.",
-            EraseLevel.DESTROY: "Records a pending physical-destruction handoff. The app cannot destroy media.",
+            EraseLevel.DESTROY: "Connected media requires a completed Clear first. Record physical destruction later, even after removal.",
         }[level]
         self._level_detail.set(detail)
         for idx, row in enumerate(self._slots):
@@ -292,13 +337,14 @@ class GuardedMultiEraseFrame(ttk.Frame):
                 row.set_actions(start_enabled=False, verify_label="Result")
             elif level == EraseLevel.DESTROY:
                 recorded_done = idx in self._destroyed_slots
-                row.set_actions(start_label="Prepare", start_enabled=not has_result,
+                has_clear = (idx, EraseLevel.CLEAR) in self._reports_by_slot
+                row.set_actions(start_label="Prepare", start_enabled=has_clear and not has_result,
                                 verify_label="Recorded" if recorded_done else "Record Done",
                                 verify_enabled=has_result and not recorded_done)
             else:
                 row.set_actions(verify_label="Result", verify_enabled=has_result)
 
-    def _authorize(self, idx: int) -> tuple[int, EraseLevel, str, int] | None:
+    def _authorize(self, idx: int) -> tuple[int, EraseLevel, str, int, Path | None] | None:
         if not self._active or not self._baseline_ready or idx >= len(self._disks):
             return None
         level = EraseLevel(self._level_var.get())
@@ -312,11 +358,21 @@ class GuardedMultiEraseFrame(ttk.Frame):
             self._log("[Guarded] Enter the operator name before authorization.")
             return None
         disk = self._disks[idx]
+        clear_path = None
+        if level == EraseLevel.DESTROY:
+            clear_path = self._reports_by_slot.get((idx, EraseLevel.CLEAR))
+            try:
+                clear = verified_clear_report(disk, self._reports, clear_path)
+            except EraseError as exc:
+                self._log(f"[Disk {disk.disk_number}] Prepare Destroy denied: {exc}")
+                return None
         message = (
             f"{level.value} - Disk {disk.disk_number}\n{disk.description}\n"
             f"Stable identity: {disk.stable_key}\n\n"
             + ("This will overwrite every user-addressable byte on the selected disk."
                if level == EraseLevel.CLEAR else
+               f"Verified Clear: {clear['attempt_id']} at {clear['completed_utc']}. "
+               "Confirm this media has not been written to or reused since that Clear. "
                "This records a pending physical-destruction handoff; it does not erase the disk.")
             + f"\n\nType disk number {disk.disk_number} to authorize:"
         )
@@ -326,7 +382,7 @@ class GuardedMultiEraseFrame(ttk.Frame):
         if entered is None or entered.strip() != str(disk.disk_number):
             self._log(f"[Disk {disk.disk_number}] Authorization declined or incorrect.")
             return None
-        return idx, level, operator, disk.disk_number
+        return idx, level, operator, disk.disk_number, clear_path
 
     def _start_slot(self, idx: int) -> None:
         if idx in self._workers or any(item[0] == idx for item in self._queue):
@@ -351,7 +407,7 @@ class GuardedMultiEraseFrame(ttk.Frame):
 
     def _drain(self) -> None:
         while self._queue and len(self._workers) < self._max_concurrent:
-            idx, level, operator, number = self._queue.pop(0)
+            idx, level, operator, number, clear_path = self._queue.pop(0)
             disk = self._disks[idx]
             if self._reports is None:
                 try:
@@ -364,6 +420,7 @@ class GuardedMultiEraseFrame(ttk.Frame):
                 self, disk, self._store, self._reports, level, operator, number,
                 on_progress=lambda phase, done, total, i=idx: self._progress(i, phase, done, total),
                 on_done=lambda result, error, i=idx: self._done(i, result, error),
+                clear_report_path=clear_path,
             )
             self._workers[idx] = worker
             self._slots[idx].set_status(CloneStatus.RUNNING)
@@ -429,36 +486,373 @@ class GuardedMultiEraseFrame(ttk.Frame):
             return
         if self._reports is None:
             return
-        disk = self._disks[idx]
         if level == EraseLevel.DESTROY:
-            evidence = simpledialog.askstring(
-                "Record Physical Destruction",
-                "Only after the media has been physically destroyed, enter its evidence or disposal reference:",
-                parent=self.winfo_toplevel(),
+            self._open_records(path)
+            return
+        self._open_health_review(path)
+
+    def _open_records(self, selected_path: Path | None = None) -> None:
+        if self._records_window is not None and self._records_window.winfo_exists():
+            self._records_window.lift()
+            self._refresh_records(selected_path)
+            return
+        window = tk.Toplevel(self)
+        window.title("Destruction Records")
+        window.geometry("940x900")
+        window.columnconfigure(0, weight=1)
+        window.rowconfigure(1, weight=1)
+        self._records_window = window
+        ttk.Label(
+            window, text="Clear and physical destruction are separate outcomes. "
+            "Record destruction only after it has occurred.", wraplength=880,
+        ).grid(row=0, column=0, sticky=EW, padx=10, pady=8)
+        self._records_tree = ttk.Treeview(
+            window, columns=("target", "level", "clear", "status", "created"),
+            show="headings", height=9,
+        )
+        for key, label, width in (
+            ("target", "Media", 240), ("level", "Level", 80),
+            ("clear", "Clear", 150), ("status", "Outcome", 220),
+            ("created", "Started UTC", 180),
+        ):
+            self._records_tree.heading(key, text=label)
+            self._records_tree.column(key, width=width, stretch=True)
+        self._records_tree.grid(row=1, column=0, sticky=NSEW, padx=10)
+        self._record_rows: dict[str, tuple[Path, dict]] = {}
+        self._record_detail = ttk.StringVar(value="Select a record to inspect its Clear link and status.")
+        ttk.Label(window, textvariable=self._record_detail, wraplength=880).grid(
+            row=2, column=0, sticky=EW, padx=10, pady=6,
+        )
+        self._records_tree.bind("<<TreeviewSelect>>", self._show_record_detail)
+
+        attestation = ttk.LabelFrame(
+            window, text="Record completed physical destruction — procedure is operator entered",
+        )
+        attestation.grid(row=3, column=0, sticky=EW, padx=10, pady=6)
+        attestation.columnconfigure(1, weight=1)
+        self._destroy_fields = {
+            "method": ttk.StringVar(),
+            "performed_by": ttk.StringVar(),
+            "performed_at": ttk.StringVar(),
+            "location": ttk.StringVar(),
+            "evidence": ttk.StringVar(),
+            "media_identity": ttk.StringVar(),
+            "procedure_source": ttk.StringVar(),
+        }
+        for row, (key, label) in enumerate((
+            ("method", "Method"), ("performed_by", "Performed by"),
+            ("performed_at", "When (ISO 8601 with timezone)"),
+            ("location", "Location or provider"),
+            ("evidence", "Evidence or disposal reference"),
+            ("media_identity", "Physical media manufacturer / model / ID"),
+            ("procedure_source", "Manufacturer or internal procedure reference (if any)"),
+        )):
+            ttk.Label(attestation, text=label).grid(row=row, column=0, sticky=W, padx=6, pady=3)
+            if key == "method":
+                editor = ttk.Combobox(
+                    attestation, textvariable=self._destroy_fields[key],
+                    values=("Fragmented into pieces", "Shredded", "Other documented method"),
+                )
+            else:
+                editor = ttk.Entry(attestation, textvariable=self._destroy_fields[key])
+            editor.grid(row=row, column=1, sticky=EW, padx=6, pady=3)
+        ttk.Label(attestation, text="Procedure/instructions used").grid(
+            row=7, column=0, sticky=W, padx=6, pady=3,
+        )
+        self._procedure_text = tk.Text(attestation, height=3, wrap=tk.WORD)
+        self._procedure_text.grid(row=7, column=1, sticky=EW, padx=6, pady=3)
+        ttk.Label(
+            attestation, text="No manufacturer-specific procedure is verified for this model; "
+                              "an empty source is recorded as unverified.", wraplength=790,
+        ).grid(row=8, column=0, columnspan=2, sticky=W, padx=6, pady=3)
+        ttk.Button(attestation, text="Attest Selected Record", bootstyle="danger-outline",
+                   command=self._attest_selected_record).grid(
+            row=9, column=1, sticky=W, padx=6, pady=8,
+        )
+        ttk.Button(attestation, text="Prepare From Failed Clear", bootstyle="warning-outline",
+                   command=self._prepare_failed_clear).grid(
+            row=10, column=1, sticky=W, padx=6, pady=(0, 8),
+        )
+        ttk.Button(attestation, text="Review Selected Clear Health", bootstyle="info-outline",
+                   command=self._review_selected_clear).grid(
+            row=10, column=0, sticky=W, padx=6, pady=(0, 8),
+        )
+
+        unattached = ttk.LabelFrame(window, text="Media with no usable computer interface")
+        unattached.grid(row=4, column=0, sticky=EW, padx=10, pady=6)
+        unattached.columnconfigure(1, weight=1)
+        self._unattached_fields = {
+            "description": ttk.StringVar(), "identifier": ttk.StringVar(),
+            "reason": ttk.StringVar(),
+        }
+        for row, (key, label) in enumerate((
+            ("description", "Media description"),
+            ("identifier", "Serial, asset tag, or unique identifier"),
+            ("reason", "Why the media cannot be connected for Clear"),
+        )):
+            ttk.Label(unattached, text=label).grid(row=row, column=0, sticky=W, padx=6, pady=3)
+            ttk.Entry(unattached, textvariable=self._unattached_fields[key]).grid(
+                row=row, column=1, sticky=EW, padx=6, pady=3,
             )
-            if not evidence:
-                return
-            if not messagebox.askyesno(
-                "Attest Physical Destruction",
-                f"Confirm Disk {disk.disk_number} was physically destroyed? "
-                "The app did not perform destruction.",
-                icon="warning", parent=self.winfo_toplevel(),
-            ):
-                return
+        ttk.Button(unattached, text="Prepare Exception Record", bootstyle="warning-outline",
+                   command=self._prepare_unattached).grid(
+            row=3, column=1, sticky=W, padx=6, pady=8,
+        )
+        self._refresh_records(selected_path)
+
+    def _refresh_records(self, selected_path: Path | None = None) -> None:
+        tree = self._records_tree
+        tree.delete(*tree.get_children())
+        self._record_rows.clear()
+        try:
+            if self._reports is None:
+                self._reports = EraseReportStore()
+            records = self._reports.list_reports()
+        except Exception as exc:
+            self._record_detail.set(f"Report directory unavailable: {exc}")
+            return
+        for path, report in records:
+            target = report.get("target", {})
+            if not isinstance(target, dict):
+                continue
+            label = target.get("description") or (
+                f"Disk {target.get('disk_number')}: {target.get('model', 'unknown')}"
+            )
+            clear = report.get("clear_before_destroy", {})
+            if not isinstance(clear, dict):
+                clear = {}
+            if report.get("level") not in (EraseLevel.CLEAR.value, EraseLevel.DESTROY.value):
+                continue
+            key = str(path)
+            self._record_rows[key] = (path, report)
+            tree.insert("", END, iid=key, values=(
+                label, report.get("level"),
+                clear.get("status", "—") if report.get("level") == EraseLevel.DESTROY.value
+                else report.get("status", "unknown"),
+                report.get("status", "unknown"),
+                report.get("started_utc", ""),
+            ))
+        if selected_path is not None and str(selected_path) in self._record_rows:
+            tree.selection_set(str(selected_path))
+            tree.see(str(selected_path))
+            self._show_record_detail()
+
+    def _show_record_detail(self, _event=None) -> None:
+        selected = self._records_tree.selection()
+        if not selected:
+            return
+        _path, report = self._record_rows[selected[0]]
+        clear = report.get("clear_before_destroy", {})
+        if not isinstance(clear, dict):
+            clear = {}
+        if report.get("level") == EraseLevel.CLEAR.value:
+            reviews = report.get("health_reviews", [])
+            health = reviews[-1].get("health_status", "unknown") if reviews else "not reviewed"
+            self._record_detail.set(
+                f"Clear attempt {report.get('attempt_id')} | {report.get('status')} | "
+                f"written {report.get('bytes_written', 0)} bytes | "
+                f"verified {report.get('bytes_verified', 0)} bytes | "
+                f"CrystalDiskInfo: {health}"
+            )
+            return
+        summary = (
+            f"Record {report.get('attempt_id')} | Clear: {clear.get('status')} "
+            f"{clear.get('attempt_id', '')} | Destruction: {report.get('status')}"
+        )
+        if clear.get("reason"):
+            summary += f" | Clear exception: {clear['reason']}"
+        self._record_detail.set(summary)
+
+    def _prepare_failed_clear(self) -> None:
+        selected = self._records_tree.selection()
+        if not selected:
+            return
+        path, report = self._record_rows[selected[0]]
+        if report.get("level") != EraseLevel.CLEAR.value:
+            return
+        reason = simpledialog.askstring(
+            "Failed Clear Exception",
+            "Why can this Clear attempt not be completed? The failure report will be linked; "
+            "no completed Clear will be claimed.", parent=self._records_window,
+        )
+        if not reason or not messagebox.askyesno(
+            "Prepare Destruction Exception",
+            "Record this failed Clear as an exception and prepare physical destruction? "
+            "No disk command will be issued.",
+            icon="warning", parent=self._records_window,
+        ):
+            return
+        try:
+            result = prepare_failed_clear_destroy(
+                self._reports, operator=self._operator_var.get(),
+                clear_report_path=path, exception_reason=reason,
+            )
+        except Exception as exc:
+            messagebox.showerror("Exception Failed", str(exc), parent=self._records_window)
+            return
+        self._log(f"[Destroy] Failed Clear linked as an exception: {result.report_path}")
+        self._refresh_records(result.report_path)
+
+    def _review_selected_clear(self) -> None:
+        selected = self._records_tree.selection()
+        if not selected:
+            return
+        path, report = self._record_rows[selected[0]]
+        if report.get("level") == EraseLevel.CLEAR.value:
+            self._open_health_review(path)
+
+    def _open_health_review(self, path: Path) -> None:
+        try:
+            report = self._reports.load(path)
+            if report.get("level") != EraseLevel.CLEAR.value:
+                raise EraseError("selected record is not a Clear report")
+        except Exception as exc:
+            messagebox.showerror("Clear Report Unavailable", str(exc), parent=self.winfo_toplevel())
+            return
+        if self._health_window is not None and self._health_window.winfo_exists():
+            self._health_window.destroy()
+        window = tk.Toplevel(self)
+        window.title("Clear and CrystalDiskInfo Health Review")
+        window.geometry("700x470")
+        window.columnconfigure(1, weight=1)
+        self._health_window = window
+        target = report.get("target", {})
+        if not isinstance(target, dict):
+            target = {}
+        ttk.Label(
+            window,
+            text=f"Clear: {report.get('status')} | Disk {target.get('disk_number')} "
+                 f"{target.get('model')} | {target.get('serial')}\n"
+                 f"Report: {path}\n"
+                 "Compare the CrystalDiskInfo model/serial with this target. "
+                 "Health does not change Clear into Purge or Destroy.",
+            wraplength=670,
+        ).grid(row=0, column=0, columnspan=2, sticky=W, padx=10, pady=10)
+        fields = {
+            "identity": ttk.StringVar(), "status": ttk.StringVar(value="Unknown"),
+            "raw05": ttk.StringVar(), "evidence": ttk.StringVar(),
+            "notes": ttk.StringVar(),
+        }
+        for row, (key, label) in enumerate((
+            ("identity", "CrystalDiskInfo model / serial"),
+            ("status", "Health status"),
+            ("raw05", "SMART 05 raw value (hex)"),
+            ("evidence", "Screenshot or text-report reference"),
+            ("notes", "Notes"),
+        ), start=1):
+            ttk.Label(window, text=label).grid(row=row, column=0, sticky=W, padx=10, pady=5)
+            if key == "status":
+                editor = ttk.Combobox(
+                    window, textvariable=fields[key], state="readonly",
+                    values=("Good", "Caution", "Bad", "Unknown"),
+                )
+            else:
+                editor = ttk.Entry(window, textvariable=fields[key])
+            editor.grid(row=row, column=1, sticky=EW, padx=10, pady=5)
+        matched = ttk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            window, text="I matched the CrystalDiskInfo drive to this Clear target",
+            variable=matched,
+        ).grid(row=6, column=0, columnspan=2, sticky=W, padx=10, pady=7)
+
+        def save_review() -> None:
             try:
-                result = attest_destroy(
-                    disk, self._reports, path, operator=self._operator_var.get(), evidence=evidence,
+                review = record_clear_health_review(
+                    self._reports, path, operator=self._operator_var.get(),
+                    observed_identity=fields["identity"].get(),
+                    health_status=fields["status"].get(),
+                    reallocated_raw=fields["raw05"].get(),
+                    evidence_reference=fields["evidence"].get(),
+                    identity_match_attested=matched.get(), notes=fields["notes"].get(),
                 )
             except Exception as exc:
-                self._log(f"[Disk {disk.disk_number}] Destruction attestation failed: {exc}")
-            else:
-                self._log(f"[Disk {disk.disk_number}] Operator-attested destruction: {result.report_path}")
-                self._destroyed_slots.add(idx)
-                self._slots[idx].set_actions(start_enabled=False, verify_label="Recorded")
+                messagebox.showerror("Health Review Failed", str(exc), parent=window)
+                return
+            self._log(f"[Health] CrystalDiskInfo {review['health_status']}: "
+                      f"{review['recommendation']} for {path}")
+            recommendation = {
+                "destroy_recommended_for_health_review":
+                    "Drive health is concerning; review it for destruction instead of reuse.",
+                "no_reported_health_trigger":
+                    "No health warning was entered. This does not establish a Purge result.",
+                "health_inconclusive":
+                    "Health is inconclusive; review the drive before reuse or disposition.",
+            }[review["recommendation"]]
+            if self._records_window is not None and self._records_window.winfo_exists():
+                self._refresh_records(path)
+            messagebox.showinfo(
+                "Health Review Recorded",
+                recommendation + "\nThis is advisory and does not change the Clear result.",
+                parent=window,
+            )
+            window.destroy()
+
+        ttk.Button(window, text="Record Health Review", bootstyle="info",
+                   command=save_review).grid(row=7, column=1, sticky=W, padx=10, pady=10)
+
+    def _prepare_unattached(self) -> None:
+        if not self._operator_var.get().strip():
+            messagebox.showerror("Operator Required", "Enter the operator in the main Erase panel.",
+                                 parent=self._records_window)
             return
-        messagebox.showinfo(
-            "Clear Verification Result",
-            f"The automatic full read-back result is in:\n{path}\n\n"
-            "A read-back of zeros does not prove flash spare cells were purged.",
-            parent=self.winfo_toplevel(),
-        )
+        fields = {key: value.get().strip() for key, value in self._unattached_fields.items()}
+        if not messagebox.askyesno(
+            "Prepare Clear Exception",
+            "Confirm this media has no usable computer interface for Clear. This records an exception, "
+            "not a completed Clear or physical destruction.",
+            icon="warning", parent=self._records_window,
+        ):
+            return
+        try:
+            result = prepare_unattached_destroy(
+                self._reports, operator=self._operator_var.get(),
+                description=fields["description"], identifier=fields["identifier"],
+                clear_exception=fields["reason"],
+            )
+        except Exception as exc:
+            messagebox.showerror("Record Failed", str(exc), parent=self._records_window)
+            return
+        self._log(f"[Destroy] Clear exception pending destruction: {result.report_path}")
+        self._refresh_records(result.report_path)
+
+    def _attest_selected_record(self) -> None:
+        selected = self._records_tree.selection()
+        if not selected:
+            return
+        path, report = self._record_rows[selected[0]]
+        if report.get("status") != "pending_physical_destruction":
+            return
+        if not messagebox.askyesno(
+            "Attest Physical Destruction",
+            "Confirm the selected media was physically destroyed. The app cannot "
+            "inspect the media or independently verify this attestation.",
+            icon="warning", parent=self._records_window,
+        ):
+            return
+        target = report.get("target", {})
+        try:
+            if not isinstance(target, dict):
+                raise EraseError("destruction record has invalid media identity")
+            disk = None if target.get("kind") == "unattached_media" else DiskIdentity(
+                **{key: value for key, value in target.items()
+                   if key in DiskIdentity.__dataclass_fields__}
+            )
+            fields = {key: value.get() for key, value in self._destroy_fields.items()}
+            result = attest_destroy(
+                disk, self._reports, path, operator=self._operator_var.get(),
+                evidence=fields["evidence"], method=fields["method"],
+                performed_by=fields["performed_by"], location=fields["location"],
+                performed_at=fields["performed_at"],
+                media_identity=fields["media_identity"],
+                procedure_text=self._procedure_text.get("1.0", END),
+                procedure_source=fields["procedure_source"],
+            )
+        except Exception as exc:
+            messagebox.showerror("Attestation Failed", str(exc), parent=self._records_window)
+            return
+        self._log(f"[Destroy] Operator-attested physical destruction: {result.report_path}")
+        for idx, current in enumerate(self._disks):
+            if disk is not None and current.stable_key == disk.stable_key:
+                self._destroyed_slots.add(idx)
+        self._on_level_change()
+        self._refresh_records(result.report_path)

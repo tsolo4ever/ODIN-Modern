@@ -33,7 +33,7 @@ class EraseReportStore:
     disk_number_provider: Callable[[str], int] = get_path_disk_number
     system_disk_provider: Callable[[], int] = get_system_disk_number
 
-    def ensure_safe(self, disk: DiskIdentity) -> None:
+    def ensure_root_safe(self) -> int:
         root = self.root.resolve()
         if os.name == "nt":
             existing = root
@@ -52,15 +52,26 @@ class EraseReportStore:
         system_disk = self.system_disk_provider()
         if report_disk < 0 or system_disk < 0 or report_disk != system_disk:
             raise EraseReportError("report directory must be on the verified Windows system disk")
-        if report_disk == disk.disk_number:
-            raise EraseReportError("report directory is on the selected target")
         try:
             root.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise EraseReportError(f"cannot create report directory: {exc}") from exc
+        return system_disk
+
+    def ensure_safe(self, disk: DiskIdentity) -> None:
+        system_disk = self.ensure_root_safe()
+        if system_disk == disk.disk_number:
+            raise EraseReportError("report directory is on the selected target")
 
     def save(self, disk: DiskIdentity, report: dict[str, Any]) -> Path:
         self.ensure_safe(disk)
+        return self._save(report)
+
+    def save_unattached(self, report: dict[str, Any]) -> Path:
+        self.ensure_root_safe()
+        return self._save(report)
+
+    def _save(self, report: dict[str, Any]) -> Path:
         try:
             attempt_id = str(uuid.UUID(str(report["attempt_id"])))
         except (KeyError, TypeError, ValueError) as exc:
@@ -83,3 +94,29 @@ class EraseReportStore:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
             raise EraseReportError(f"cannot save erase report: {exc}") from exc
+
+    def load(self, path: Path) -> dict[str, Any]:
+        self.ensure_root_safe()
+        resolved = path.resolve()
+        if resolved.parent != self.root.resolve():
+            raise EraseReportError("report is outside the report directory")
+        try:
+            attempt_id = str(uuid.UUID(resolved.stem))
+            report = json.loads(resolved.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise EraseReportError(f"cannot read erase report: {exc}") from exc
+        if not isinstance(report, dict) or report.get("attempt_id") != attempt_id:
+            raise EraseReportError("erase report ID does not match its filename")
+        return report
+
+    def list_reports(self, *, level: str | None = None) -> list[tuple[Path, dict[str, Any]]]:
+        self.ensure_root_safe()
+        found = []
+        for path in self.root.resolve().glob("*.json"):
+            try:
+                report = self.load(path)
+            except EraseReportError:
+                continue
+            if level is None or report.get("level") == level:
+                found.append((path, report))
+        return sorted(found, key=lambda item: str(item[1].get("started_utc", "")), reverse=True)
