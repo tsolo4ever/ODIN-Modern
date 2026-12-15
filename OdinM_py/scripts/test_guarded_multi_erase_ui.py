@@ -104,7 +104,50 @@ def test_cfast_reader_is_excluded_without_card_identity(root, tmp_path):
         reader = DiskIdentity(**{**asdict(reader), "model": "SanDisk CFast SDDR-299"})
         panel._show_targets([EligibilityDecision(reader, True)])
         assert not panel._disks
-        assert "reader identity" in panel._log_box.get("1.0", "end")
+        assert "inserted card identity was not verified" in panel._log_box.get("1.0", "end")
+    finally:
+        panel.destroy()
+
+
+def test_cfast_card_identity_is_shown_and_typed_before_queue(root, tmp_path, monkeypatch):
+    panel = frame(root, tmp_path)
+    try:
+        panel._clear_slots()
+        reader = disk(2)
+        reader = DiskIdentity(**{**asdict(reader), "model": "SanDisk CFast SDDR-299"})
+        media = erase_ui.EraseMediaIdentity("CFast 3ME4", "CARD-ONE", "L19325G", 4096)
+        monkeypatch.setattr(
+            erase_ui, "list_guarded_candidates",
+            lambda _store: [EligibilityDecision(reader, True)],
+        )
+        monkeypatch.setattr(erase_ui, "identify_cfast_media", lambda _disk: media)
+        panel._show_targets(panel._scan_targets())
+        assert panel._media_by_slot == [media]
+        assert "CARD-ONE" in panel._slots[0]._info_var.get()
+        panel._operator_var.set("Synthetic operator")
+        answers = iter([
+            "Bank Buster 1.02-68645", "photo-1", "game ID 1.02-68645", "2",
+            "Bank Buster 1.02-68645", "photo-1", "game ID 1.02-68645", "2 CARD-ONE",
+        ])
+        monkeypatch.setattr(erase_ui.simpledialog, "askstring", lambda *_a, **_k: next(answers))
+        assert panel._authorize(0) is None
+        approved = panel._authorize(0)
+        assert approved[5] == media
+        assert approved[6:] == (
+            "Bank Buster 1.02-68645", "photo-1", "game ID 1.02-68645",
+        )
+    finally:
+        panel.destroy()
+
+
+def test_erase_canvas_and_log_follow_dark_theme(root, tmp_path):
+    panel = frame(root, tmp_path)
+    try:
+        colors = ttk.Style().colors
+        expected = getattr(colors, "inputbg", colors.bg)
+        assert panel._slots_canvas.cget("background") == expected
+        assert panel._log_box.cget("background") == expected
+        assert panel._log_box.cget("foreground") == getattr(colors, "inputfg", colors.fg)
     finally:
         panel.destroy()
 
@@ -134,6 +177,41 @@ def test_saved_clear_reenables_destroy_after_target_refresh(root, tmp_path, monk
         assert panel._authorize(0)[4] == path
         panel._open_health_review(path)
         assert panel._health_window.winfo_exists()
+    finally:
+        panel.destroy()
+
+
+def test_matching_smart_card_outcome_is_saved_on_clear_record(root, tmp_path, monkeypatch):
+    panel = frame(root, tmp_path)
+    try:
+        target = panel._disks[0]
+        identity = asdict(target)
+        identity["stable_key"] = target.stable_key
+        identity["descriptor_key"] = target.descriptor_key
+        clear = {
+            "schema_version": 1, "attempt_id": str(uuid.uuid4()),
+            "started_utc": "2026-12-15T08:00:00+00:00",
+            "completed_utc": "2026-12-15T08:01:00+00:00",
+            "level": "Clear", "status": "completed_clear", "target": identity,
+            "bytes_written": target.size_bytes, "bytes_verified": target.size_bytes,
+            "media_label": {"text": "Bank Buster 1.02-68645", "evidence_reference": "label-photo"},
+            "associated_smart_card": {
+                "identity": "1.02-68645", "destruction_status": "not_attested",
+            },
+        }
+        path = panel._reports.save(target, clear)
+        panel._operator_var.set("Synthetic operator")
+        monkeypatch.setattr(erase_ui.messagebox, "askyesno", lambda *_a, **_k: True)
+        panel._open_records(path)
+        assert "1.02-68645" in panel._record_detail.get()
+        assert panel._destroy_fields["associated_smart_card_identity"].get() == "1.02-68645"
+        panel._destroy_fields["associated_smart_card_status"].set("Destroyed")
+        panel._destroy_fields["associated_smart_card_evidence"].set("chip-photo")
+        panel._record_smart_card_outcome()
+        saved = panel._reports.load(path)
+        assert saved["status"] == "completed_clear"
+        assert saved["associated_smart_card"]["destruction_status"] == "Destroyed"
+        assert saved["associated_smart_card"]["destruction_evidence_reference"] == "chip-photo"
     finally:
         panel.destroy()
 
@@ -212,7 +290,10 @@ def test_start_all_requires_each_disk_number(root, tmp_path, monkeypatch):
         def join(self):
             pass
 
-    answers = iter(["2", "wrong"])
+    answers = iter([
+        "Software A", "", "", "2",
+        "Software B", "", "", "wrong",
+    ])
 
     def answer(_title, prompt, **_kwargs):
         prompts.append(prompt)
@@ -223,8 +304,8 @@ def test_start_all_requires_each_disk_number(root, tmp_path, monkeypatch):
         monkeypatch.setattr(erase_ui.simpledialog, "askstring", answer)
         panel._operator_var.set("Synthetic operator")
         panel._start_all()
-        assert len(prompts) == 2
-        assert "Disk 2" in prompts[0] and "Disk 3" in prompts[1]
+        assert len(prompts) == 8
+        assert "Disk 2" in prompts[0] and "Disk 3" in prompts[4]
         assert started == [2]
         assert set(panel._workers) == {0}
     finally:

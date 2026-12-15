@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
+import subprocess
 import threading
 import uuid
 from collections.abc import Callable
@@ -26,6 +28,7 @@ from scripts import pyimager
 
 
 CHUNK_BYTES = 8 << 20
+SMARTCTL_EXE = Path(r"C:\Program Files\smartmontools\bin\smartctl.exe")
 
 
 class EraseLevel(StrEnum):
@@ -49,14 +52,54 @@ class EraseResult:
     report_path: Path
 
 
+@dataclass(frozen=True)
+class EraseMediaIdentity:
+    model: str
+    serial: str
+    firmware: str
+    size_bytes: int
+
+
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def erase_media_identity_issue(disk: DiskIdentity) -> str:
-    if "cfast sddr-299" in disk.model.casefold():
-        return "SanDisk CFast reader identity does not uniquely identify the inserted card"
-    return ""
+def is_cfast_reader(disk: DiskIdentity) -> bool:
+    return disk.bus_name.casefold() == "usb" and "cfast sddr-299" in disk.model.casefold()
+
+
+def identify_cfast_media(disk: DiskIdentity) -> EraseMediaIdentity:
+    if not is_cfast_reader(disk):
+        raise EraseError("ATA card identification is limited to the validated CFast reader")
+    if not SMARTCTL_EXE.is_file():
+        raise EraseError("smartctl is unavailable; CFast media identity cannot be verified")
+    try:
+        completed = subprocess.run(
+            [str(SMARTCTL_EXE), "--json", "-i", "-d", "sat", f"/dev/pd{disk.disk_number}"],
+            capture_output=True, text=True, timeout=15, check=False,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        data = json.loads(completed.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        raise EraseError(f"CFast ATA identification failed: {exc}") from exc
+    if not isinstance(data, dict):
+        raise EraseError("CFast ATA identification returned an invalid response")
+    smartctl_status = data.get("smartctl")
+    capacity_data = data.get("user_capacity")
+    if not isinstance(smartctl_status, dict) or not isinstance(capacity_data, dict):
+        raise EraseError("CFast ATA identification is incomplete")
+    if completed.returncode != 0 or smartctl_status.get("exit_status") != 0:
+        raise EraseError("CFast ATA identification did not complete successfully")
+    model = data.get("model_name")
+    serial = data.get("serial_number")
+    firmware = data.get("firmware_version")
+    capacity = capacity_data.get("bytes")
+    if (not all(isinstance(value, str) and value.strip() for value in (
+        model, serial, firmware,
+    )) or not isinstance(capacity, int) or capacity <= 0
+            or capacity != disk.size_bytes or set(serial.strip()) == {"0"}):
+        raise EraseError("CFast ATA identity is incomplete or capacity differs from Windows")
+    return EraseMediaIdentity(model.strip(), serial.strip(), firmware.strip(), capacity)
 
 
 def revalidate_erase_target(
@@ -64,6 +107,8 @@ def revalidate_erase_target(
     store: ProtectedHardwareStore,
     *,
     inventory_provider: Callable[[], list[DiskIdentity]] = query_windows_storage_inventory,
+    expected_media_identity: EraseMediaIdentity | None = None,
+    media_probe: Callable[[DiskIdentity], EraseMediaIdentity] = identify_cfast_media,
 ) -> DiskIdentity:
     records = store.load()
     if not records:
@@ -78,9 +123,14 @@ def revalidate_erase_target(
         raise EraseError("selected disk is excluded: " + "; ".join(decision.reasons))
     if _identity(decision.disk) != _identity(expected):
         raise EraseError("selected disk identity or classification changed")
-    media_issue = erase_media_identity_issue(decision.disk)
-    if media_issue:
-        raise EraseError(media_issue)
+    if is_cfast_reader(decision.disk):
+        if expected_media_identity is None:
+            raise EraseError("CFast card identity must be selected and verified")
+        actual_media = media_probe(decision.disk)
+        if actual_media != expected_media_identity:
+            raise EraseError("inserted CFast card identity changed")
+    elif expected_media_identity is not None:
+        raise EraseError("selected media identity no longer matches a CFast reader")
     return decision.disk
 
 
@@ -116,6 +166,9 @@ def run_clear(
     *,
     confirmed_disk_number: int,
     operator: str,
+    media_label: str,
+    label_evidence_reference: str = "",
+    associated_smart_card_identity: str = "",
     should_cancel: Callable[[], bool],
     on_progress: Callable[[str, int, int], None] = lambda *_: None,
     inventory_provider: Callable[[], list[DiskIdentity]] = query_windows_storage_inventory,
@@ -123,16 +176,34 @@ def run_clear(
     disk_factory: Callable[..., Any] = pyimager.Win32Disk,
     flush_provider: Callable[[Any], None] = _flush,
     bridge_probe: Callable[[], bool] = wsl_bridge_running,
+    expected_media_identity: EraseMediaIdentity | None = None,
+    media_probe: Callable[[DiskIdentity], EraseMediaIdentity] = identify_cfast_media,
 ) -> EraseResult:
     if confirmed_disk_number != expected.disk_number:
         raise EraseError("typed disk number does not match the selected disk")
     if not operator.strip():
         raise EraseError("operator name is required")
+    if not media_label.strip():
+        raise EraseError("operator-recorded media contents or label is required before Clear")
     if bridge_probe():
         raise EraseError("close WSL Bridge before an erase operation")
-    current = revalidate_erase_target(expected, store, inventory_provider=inventory_provider)
+    current = revalidate_erase_target(
+        expected, store, inventory_provider=inventory_provider,
+        expected_media_identity=expected_media_identity, media_probe=media_probe,
+    )
     reports.ensure_safe(current)
     report = _new_report(current, EraseLevel.CLEAR, operator)
+    report["media_label"] = {
+        "text": media_label.strip(),
+        "evidence_reference": label_evidence_reference.strip() or None,
+        "recorded_utc": _utc_now(),
+    }
+    report["associated_smart_card"] = {
+        "identity": associated_smart_card_identity.strip() or None,
+        "destruction_status": "not_attested",
+    }
+    if expected_media_identity is not None:
+        report["target"]["media_identity"] = asdict(expected_media_identity)
     report_path = reports.save(current, report)
     lease = None
     write_attempted = False
@@ -145,6 +216,7 @@ def run_clear(
                     raise EraseError("selected disk number changed")
                 return revalidate_erase_target(
                     expected, store, inventory_provider=inventory_provider,
+                    expected_media_identity=expected_media_identity, media_probe=media_probe,
                 )
 
             lease = isolate_provider(
@@ -152,6 +224,7 @@ def run_clear(
             )
             current = revalidate_erase_target(
                 expected, store, inventory_provider=inventory_provider,
+                expected_media_identity=expected_media_identity, media_probe=media_probe,
             )
             lease.validate(current)
             report["status"] = "in_progress_or_interrupted"
@@ -159,6 +232,11 @@ def run_clear(
             with disk_factory(current.raw_device_path, write=True) as target:
                 if target.size != current.size_bytes or target.size <= 0:
                     raise EraseError("target capacity changed before write access")
+                if expected_media_identity is not None:
+                    revalidate_erase_target(
+                        expected, store, inventory_provider=inventory_provider,
+                        expected_media_identity=expected_media_identity, media_probe=media_probe,
+                    )
                 sector = target.sector_size
                 if sector <= 0 or target.size % sector:
                     raise EraseError("target capacity is not sector-aligned")
@@ -184,6 +262,7 @@ def run_clear(
             else:
                 current = revalidate_erase_target(
                     expected, store, inventory_provider=inventory_provider,
+                    expected_media_identity=expected_media_identity, media_probe=media_probe,
                 )
                 lease.validate(current)
                 with disk_factory(current.raw_device_path) as target:
@@ -234,18 +313,27 @@ def prepare_destroy(
     clear_report_path: Path | None = None,
     continuity_confirmed: bool = False,
     inventory_provider: Callable[[], list[DiskIdentity]] = query_windows_storage_inventory,
+    expected_media_identity: EraseMediaIdentity | None = None,
+    media_probe: Callable[[DiskIdentity], EraseMediaIdentity] = identify_cfast_media,
 ) -> EraseResult:
     if confirmed_disk_number != expected.disk_number or not operator.strip():
         raise EraseError("disk-number confirmation and operator name are required")
     if not continuity_confirmed:
         raise EraseError("operator must confirm the disk was not reused after Clear")
-    current = revalidate_erase_target(expected, store, inventory_provider=inventory_provider)
-    clear = verified_clear_report(current, reports, clear_report_path)
+    current = revalidate_erase_target(
+        expected, store, inventory_provider=inventory_provider,
+        expected_media_identity=expected_media_identity, media_probe=media_probe,
+    )
+    clear = verified_clear_report(current, reports, clear_report_path, expected_media_identity)
     report = _new_report(current, EraseLevel.DESTROY, operator)
+    if expected_media_identity is not None:
+        report["target"]["media_identity"] = asdict(expected_media_identity)
     report["status"] = "pending_physical_destruction"
     clear["no_reuse_since_clear_attested_by"] = operator.strip()
     clear["continuity_attested_utc"] = _utc_now()
     report["clear_before_destroy"] = clear
+    report["media_label"] = clear.pop("media_label")
+    report["associated_smart_card"] = clear.pop("associated_smart_card")
     report["detail"] = "Verified Clear is linked; physical destruction is not yet evidenced."
     path = reports.save(current, report)
     return EraseResult(EraseLevel.DESTROY, report["status"], 0, 0, path)
@@ -253,6 +341,7 @@ def prepare_destroy(
 
 def verified_clear_report(
     disk: DiskIdentity, reports: EraseReportStore, path: Path | None,
+    expected_media_identity: EraseMediaIdentity | None = None,
 ) -> dict[str, Any]:
     if path is None:
         raise EraseError("a completed Clear report is required before connected-media Destroy")
@@ -269,6 +358,8 @@ def verified_clear_report(
             or target.get("descriptor_key") != disk.descriptor_key
             or target.get("disk_number") != disk.disk_number
             or target.get("size_bytes") != disk.size_bytes
+            or (target.get("media_identity") != asdict(expected_media_identity)
+                if expected_media_identity is not None else target.get("media_identity") is not None)
             or clear.get("bytes_written") != disk.size_bytes
             or clear.get("bytes_verified") != disk.size_bytes):
         raise EraseError("Clear report is incomplete or belongs to a different disk")
@@ -276,6 +367,8 @@ def verified_clear_report(
         "status": "completed_clear", "attempt_id": clear["attempt_id"],
         "report_path": str(path.resolve()), "completed_utc": clear["completed_utc"],
         "bytes_verified": clear["bytes_verified"],
+        "media_label": clear.get("media_label"),
+        "associated_smart_card": clear.get("associated_smart_card"),
     }
 
 
@@ -362,6 +455,11 @@ def record_clear_health_review(
     if (not disk.stable_key or target.get("stable_key") != disk.stable_key
             or target.get("descriptor_key") != disk.descriptor_key):
         raise EraseError("Clear report target identity is incomplete")
+    card = target.get("media_identity")
+    if isinstance(card, dict):
+        serial = card.get("serial")
+        if not isinstance(serial, str) or serial.casefold() not in observed_identity.casefold():
+            raise EraseError("CrystalDiskInfo identity does not include the recorded CFast serial")
     if health_status in {"Caution", "Bad"} or (raw and int(raw, 16) > 0):
         recommendation = "destroy_recommended_for_health_review"
     elif health_status == "Good" and raw:
@@ -384,6 +482,56 @@ def record_clear_health_review(
     return review
 
 
+def record_associated_smart_card_outcome(
+    reports: EraseReportStore, clear_report_path: Path, *, operator: str,
+    printed_identity: str, status: str, evidence_reference: str,
+) -> dict[str, Any]:
+    if not operator.strip():
+        raise EraseError("operator name is required for smart card outcome")
+    if status not in {"Destroyed", "Not destroyed", "Unknown", "Not applicable"}:
+        raise EraseError("smart card outcome is invalid")
+    try:
+        report = reports.load(clear_report_path)
+    except EraseReportError as exc:
+        raise EraseError(f"cannot read Clear report: {exc}") from exc
+    target = report.get("target")
+    if (report.get("level") != EraseLevel.CLEAR.value or not report.get("completed_utc")
+            or not isinstance(target, dict)):
+        raise EraseError("selected record is not a finished Clear attempt")
+    try:
+        disk = DiskIdentity(**{
+            key: value for key, value in target.items()
+            if key in DiskIdentity.__dataclass_fields__
+        })
+    except (TypeError, ValueError) as exc:
+        raise EraseError("Clear report has invalid target identity") from exc
+    if (not disk.stable_key or target.get("stable_key") != disk.stable_key
+            or target.get("descriptor_key") != disk.descriptor_key):
+        raise EraseError("Clear report target identity is incomplete")
+    previous = report.get("associated_smart_card")
+    linked_id = previous.get("identity") if isinstance(previous, dict) else None
+    entered_id = printed_identity.strip()
+    if linked_id and entered_id and entered_id != linked_id:
+        raise EraseError("smart card game ID differs from the linked Clear record")
+    identity = linked_id or entered_id or None
+    if status == "Not applicable" and identity:
+        raise EraseError("a linked smart card cannot be marked not applicable")
+    if status == "Destroyed" and (not identity or not evidence_reference.strip()):
+        raise EraseError("smart card destruction needs a printed ID and its own evidence reference")
+    if isinstance(previous, dict) and previous.get("destruction_status") == "Destroyed":
+        raise EraseError("smart card destruction is already attested in this Clear record")
+    outcome = {
+        "identity": identity, "destruction_status": status,
+        "destruction_evidence_reference": evidence_reference.strip() or None,
+        "recorded_by": operator.strip(), "recorded_utc": _utc_now(),
+        "source": "operator attestation",
+    }
+    report["associated_smart_card"] = outcome
+    report.setdefault("smart_card_outcomes", []).append(outcome)
+    reports.save(disk, report)
+    return outcome
+
+
 def prepare_failed_clear_destroy(
     reports: EraseReportStore, *, operator: str, clear_report_path: Path,
     exception_reason: str,
@@ -393,6 +541,8 @@ def prepare_failed_clear_destroy(
     disk, failed = failed_clear_report(reports, clear_report_path)
     report = _new_report(disk, EraseLevel.DESTROY, operator)
     report["status"] = "pending_physical_destruction"
+    report["media_label"] = failed.get("media_label")
+    report["associated_smart_card"] = failed.get("associated_smart_card")
     report["clear_before_destroy"] = {
         "status": "failed_clear", "attempt_id": failed["attempt_id"],
         "report_path": str(clear_report_path.resolve()),
@@ -417,6 +567,9 @@ def attest_destroy(
     media_identity: str,
     procedure_text: str,
     procedure_source: str = "",
+    associated_smart_card_status: str = "Unknown",
+    associated_smart_card_identity: str = "",
+    associated_smart_card_evidence: str = "",
 ) -> EraseResult:
     if not all(value.strip() for value in (
         operator, evidence, method, performed_by, location, performed_at,
@@ -431,6 +584,12 @@ def attest_destroy(
             raise ValueError("future time")
     except ValueError as exc:
         raise EraseError("destruction time must be ISO 8601 with a timezone") from exc
+    if associated_smart_card_status not in (
+        "Destroyed", "Not destroyed", "Unknown", "Not applicable",
+    ):
+        raise EraseError("associated smart card status is invalid")
+    if associated_smart_card_status == "Destroyed" and not associated_smart_card_evidence.strip():
+        raise EraseError("smart card destruction needs its own evidence reference")
     try:
         report = reports.load(report_path)
     except EraseReportError as exc:
@@ -440,6 +599,18 @@ def attest_destroy(
             or report.get("level") != EraseLevel.DESTROY.value
             or report.get("status") != "pending_physical_destruction"):
         raise EraseError("pending destruction record does not match this target")
+    linked_smart_card = report.get("associated_smart_card")
+    linked_smart_card_id = (
+        linked_smart_card.get("identity") if isinstance(linked_smart_card, dict) else None
+    )
+    entered_smart_card_id = associated_smart_card_identity.strip()
+    if linked_smart_card_id and entered_smart_card_id and entered_smart_card_id != linked_smart_card_id:
+        raise EraseError("smart card identity differs from the linked Clear record")
+    smart_card_id = linked_smart_card_id or entered_smart_card_id or None
+    if associated_smart_card_status == "Not applicable" and smart_card_id:
+        raise EraseError("a linked smart card cannot be marked not applicable")
+    if associated_smart_card_status == "Destroyed" and not smart_card_id:
+        raise EraseError("smart card identity must be recorded before attesting its destruction")
     if disk is None:
         clear = report.get("clear_before_destroy", {})
         if (target.get("kind") != "unattached_media" or not target.get("identifier")
@@ -458,18 +629,47 @@ def attest_destroy(
             if (not clear.get("no_reuse_since_clear_attested_by")
                     or not clear.get("continuity_attested_utc")):
                 raise EraseError("connected-media destruction record has no Clear continuity")
-            verified = verified_clear_report(disk, reports, Path(clear.get("report_path", "")))
-            if verified["attempt_id"] != clear.get("attempt_id"):
+            media_data = target.get("media_identity")
+            try:
+                expected_media = EraseMediaIdentity(**media_data) if media_data else None
+            except TypeError as exc:
+                raise EraseError("destruction record has invalid CFast media identity") from exc
+            verified = verified_clear_report(
+                disk, reports, Path(clear.get("report_path", "")), expected_media,
+            )
+            latest_card = verified["associated_smart_card"]
+            latest_card_id = latest_card.get("identity") if isinstance(latest_card, dict) else None
+            if (verified["attempt_id"] != clear.get("attempt_id")
+                    or verified["media_label"] != report.get("media_label")
+                    or latest_card_id != linked_smart_card_id):
                 raise EraseError("linked Clear report changed")
+            if (isinstance(latest_card, dict)
+                    and latest_card.get("destruction_status") == "Destroyed"
+                    and associated_smart_card_status != "Destroyed"):
+                raise EraseError("linked Clear already records smart card destruction")
         elif clear.get("status") == "failed_clear":
             failed_disk, failed = failed_clear_report(reports, Path(clear.get("report_path", "")))
+            failed_card = failed.get("associated_smart_card")
+            failed_card_id = failed_card.get("identity") if isinstance(failed_card, dict) else None
             if (not clear.get("reason") or failed_disk.stable_key != disk.stable_key
                     or failed_disk.descriptor_key != disk.descriptor_key
+                    or failed.get("target", {}).get("media_identity") != target.get("media_identity")
+                    or failed.get("media_label") != report.get("media_label")
+                    or failed_card_id != linked_smart_card_id
                     or failed["attempt_id"] != clear.get("attempt_id")):
                 raise EraseError("linked failed-Clear exception is invalid")
+            if (isinstance(failed_card, dict)
+                    and failed_card.get("destruction_status") == "Destroyed"
+                    and associated_smart_card_status != "Destroyed"):
+                raise EraseError("linked failed Clear already records smart card destruction")
         else:
             raise EraseError("connected-media destruction record has no Clear outcome")
     report["status"] = "operator_attested_destroyed"
+    report["associated_smart_card"] = {
+        "identity": smart_card_id,
+        "destruction_status": associated_smart_card_status,
+        "destruction_evidence_reference": associated_smart_card_evidence.strip() or None,
+    }
     report["method"] = method.strip()
     report["completed_utc"] = _utc_now()
     report["attested_by"] = operator.strip()
@@ -483,6 +683,11 @@ def attest_destroy(
         "procedure_source": procedure_source.strip() or None,
         "procedure_status": "operator_entered_unverified" if not procedure_source.strip()
         else "operator_entered_with_reference",
+        "associated_smart_card": {
+            "identity": smart_card_id,
+            "status": associated_smart_card_status,
+            "evidence_reference": associated_smart_card_evidence.strip() or None,
+        },
     }
     report["detail"] = "Physical destruction was attested by the operator; the app did not perform it."
     path = reports.save(disk, report) if disk is not None else reports.save_unattached(report)
@@ -491,7 +696,8 @@ def attest_destroy(
 
 class EraseWorker:
     def __init__(self, root, disk, store, reports, level, operator, confirmed_disk_number,
-                 on_progress, on_done, clear_report_path=None):
+                 on_progress, on_done, clear_report_path=None, media_identity=None,
+                 media_label="", label_evidence_reference="", associated_smart_card_identity=""):
         self.root = root
         self.disk = disk
         self.store = store
@@ -500,6 +706,10 @@ class EraseWorker:
         self.operator = operator
         self.confirmed_disk_number = confirmed_disk_number
         self.clear_report_path = clear_report_path
+        self.media_identity = media_identity
+        self.media_label = media_label
+        self.label_evidence_reference = label_evidence_reference
+        self.associated_smart_card_identity = associated_smart_card_identity
         self.on_progress = on_progress
         self.on_done = on_done
         self.cancel = threading.Event()
@@ -527,6 +737,10 @@ class EraseWorker:
                     self.disk, self.store, self.reports,
                     confirmed_disk_number=self.confirmed_disk_number,
                     operator=self.operator, should_cancel=self.cancel.is_set,
+                    media_label=self.media_label,
+                    label_evidence_reference=self.label_evidence_reference,
+                    associated_smart_card_identity=self.associated_smart_card_identity,
+                    expected_media_identity=self.media_identity,
                     on_progress=lambda phase, done, total: self.root.after(
                         0, self.on_progress, phase, done, total,
                     ),
@@ -539,6 +753,7 @@ class EraseWorker:
                     confirmed_disk_number=self.confirmed_disk_number, operator=self.operator,
                     clear_report_path=self.clear_report_path,
                     continuity_confirmed=True,
+                    expected_media_identity=self.media_identity,
                 )
             else:
                 raise EraseError(

@@ -7,20 +7,25 @@ import sys
 import tempfile
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+import erase_worker as erase_module  # noqa: E402
 from erase_report import EraseReportError, EraseReportStore  # noqa: E402
 from confirmed_disk import isolate_disk  # noqa: E402
 from erase_worker import (  # noqa: E402
     EraseError,
+    EraseMediaIdentity,
     attest_destroy,
+    identify_cfast_media,
     prepare_destroy,
     prepare_failed_clear_destroy,
     prepare_unattached_destroy,
+    record_associated_smart_card_outcome,
     record_clear_health_review,
     revalidate_erase_target,
     run_clear,
@@ -103,7 +108,8 @@ class FakeLease:
         return None
 
 
-def clear_with_fakes(expected, protected, reports, *, inventory=None, cancel=None, data=None):
+def clear_with_fakes(expected, protected, reports, *, inventory=None, cancel=None, data=None,
+                     media=None, media_probe=None):
     data = data if data is not None else bytearray(b"X" * 4096)
     events = []
 
@@ -118,11 +124,15 @@ def clear_with_fakes(expected, protected, reports, *, inventory=None, cancel=Non
 
     outcome = run_clear(
         expected, protected, reports, confirmed_disk_number=expected.disk_number,
-        operator="Operator One", should_cancel=cancel or (lambda: False),
+        operator="Operator One", media_label="Synthetic software v1",
+        associated_smart_card_identity="SMART-CARD-1",
+        should_cancel=cancel or (lambda: False),
         inventory_provider=inventory or (lambda: [disk(0), expected]),
         isolate_provider=isolate, disk_factory=factory,
         flush_provider=lambda _disk: events.append("flush"),
         bridge_probe=lambda: False,
+        expected_media_identity=media,
+        **({"media_probe": media_probe} if media_probe is not None else {}),
     )
     return outcome, data, events
 
@@ -142,6 +152,9 @@ def test_clear_writes_and_reads_back_entire_addressable_disk(removable):
         report = json.loads(result.report_path.read_text(encoding="utf-8"))
         assert report["status"] == "completed_clear"
         assert report["level"] == "Clear"
+        assert report["media_label"]["text"] == "Synthetic software v1"
+        assert report["associated_smart_card"]["identity"] == "SMART-CARD-1"
+        assert report["associated_smart_card"]["destruction_status"] == "not_attested"
 
 
 @pytest.mark.parametrize("inventory", [
@@ -159,7 +172,8 @@ def test_denied_target_never_opens_or_isolates(inventory):
         with pytest.raises(EraseError):
             run_clear(
                 disk(), protected, reports, confirmed_disk_number=3,
-                operator="Operator One", should_cancel=lambda: False,
+                operator="Operator One", media_label="Synthetic software v1",
+                should_cancel=lambda: False,
                 inventory_provider=lambda: inventory(disk()),
                 isolate_provider=lambda *_args, **_kwargs: calls.append("isolate"),
                 disk_factory=lambda *_args, **_kwargs: calls.append("open"),
@@ -180,6 +194,22 @@ def test_missing_baseline_fails_closed():
         assert not reports.root.exists()
 
 
+def test_clear_requires_operator_recorded_media_label_before_disk_access():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        accessed = []
+        with pytest.raises(EraseError, match="media contents or label"):
+            run_clear(
+                disk(), protected, reports, confirmed_disk_number=3,
+                operator="Operator One", media_label=" ", should_cancel=lambda: False,
+                inventory_provider=lambda: accessed.append("inventory") or [disk(0), disk()],
+                isolate_provider=lambda *_args, **_kwargs: accessed.append("isolate"),
+                disk_factory=lambda *_args, **_kwargs: accessed.append("open"),
+                bridge_probe=lambda: False,
+            )
+        assert accessed == []
+
+
 def test_report_on_target_fails_before_isolation_or_write():
     with tempfile.TemporaryDirectory() as folder:
         protected, reports = stores(folder)
@@ -189,7 +219,8 @@ def test_report_on_target_fails_before_isolation_or_write():
         with pytest.raises(EraseReportError, match="selected target"):
             run_clear(
                 disk(), protected, reports, confirmed_disk_number=3,
-                operator="Operator One", should_cancel=lambda: False,
+                operator="Operator One", media_label="Synthetic software v1",
+                should_cancel=lambda: False,
                 inventory_provider=lambda: [disk(0), disk()],
                 isolate_provider=lambda *_args, **_kwargs: calls.append("isolate"),
                 disk_factory=lambda *_args, **_kwargs: calls.append("open"),
@@ -232,7 +263,8 @@ def test_target_change_after_isolation_never_opens_raw_disk():
         with pytest.raises(EraseError, match="classification changed"):
             run_clear(
                 disk(), protected, reports, confirmed_disk_number=3,
-                operator="Operator One", should_cancel=lambda: False,
+                operator="Operator One", media_label="Synthetic software v1",
+                should_cancel=lambda: False,
                 inventory_provider=inventory,
                 isolate_provider=lambda *_args, **_kwargs: (calls.append("isolate"), FakeLease())[1],
                 disk_factory=lambda *_args, **_kwargs: calls.append("open"),
@@ -277,26 +309,87 @@ def test_destroy_requires_separate_operator_attestation():
         assert pending["clear_before_destroy"]["attempt_id"] == reports.load(
             cleared.report_path,
         )["attempt_id"]
+        assert pending["media_label"]["text"] == "Synthetic software v1"
+        assert pending["associated_smart_card"]["identity"] == "SMART-CARD-1"
         with pytest.raises(EraseError, match="evidence"):
             attest_destroy(disk(), reports, result.report_path,
                            operator="Operator One", evidence="", performed_by="Operator One",
                            method="Fragmented into pieces",
                            location="Workshop", performed_at="2026-12-15T04:00:00-06:00",
                            **ATTEST_EXTRA)
+        with pytest.raises(EraseError, match="smart card destruction needs"):
+            attest_destroy(
+                disk(), reports, result.report_path, operator="Operator One",
+                evidence="disposal-reference-123", method="Fragmented into pieces",
+                performed_by="Operator One", location="Workshop",
+                performed_at="2026-12-15T04:00:00-06:00",
+                associated_smart_card_status="Destroyed", **ATTEST_EXTRA,
+            )
+        with pytest.raises(EraseError, match="not applicable"):
+            attest_destroy(
+                disk(), reports, result.report_path, operator="Operator One",
+                evidence="disposal-reference-123", method="Fragmented into pieces",
+                performed_by="Operator One", location="Workshop",
+                performed_at="2026-12-15T04:00:00-06:00",
+                associated_smart_card_status="Not applicable", **ATTEST_EXTRA,
+            )
         completed = attest_destroy(
             disk(), reports, result.report_path, operator="Operator One",
             evidence="disposal-reference-123", method="Fragmented into pieces",
             performed_by="Operator One",
             location="Workshop", performed_at="2026-12-15T04:00:00-06:00",
+            associated_smart_card_status="Destroyed",
+            associated_smart_card_identity="SMART-CARD-1",
+            associated_smart_card_evidence="smart-card-photo-1",
             **ATTEST_EXTRA,
         )
         assert completed.status == "operator_attested_destroyed"
         assert reports.load(completed.report_path)["destruction"]["method"] == "Fragmented into pieces"
+        assert reports.load(completed.report_path)["destruction"]["associated_smart_card"] == {
+            "identity": "SMART-CARD-1", "status": "Destroyed",
+            "evidence_reference": "smart-card-photo-1",
+        }
+        assert reports.load(completed.report_path)["associated_smart_card"]["destruction_status"] == "Destroyed"
         with pytest.raises(EraseError, match="pending"):
             attest_destroy(disk(), reports, result.report_path,
                            operator="Operator One", evidence="again", method="Fragmented into pieces",
                            performed_by="Operator One", location="Workshop",
                            performed_at="2026-12-15T04:00:00-06:00", **ATTEST_EXTRA)
+
+
+def test_smart_card_outcome_can_be_recorded_after_clear_without_destroying_disk():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        cleared, _data, _events = clear_with_fakes(disk(), protected, reports)
+        with pytest.raises(EraseError, match="differs"):
+            record_associated_smart_card_outcome(
+                reports, cleared.report_path, operator="Operator One",
+                printed_identity="OTHER-GAME", status="Destroyed",
+                evidence_reference="photo-smart-1",
+            )
+        with pytest.raises(EraseError, match="evidence"):
+            record_associated_smart_card_outcome(
+                reports, cleared.report_path, operator="Operator One",
+                printed_identity="SMART-CARD-1", status="Destroyed",
+                evidence_reference="",
+            )
+        outcome = record_associated_smart_card_outcome(
+            reports, cleared.report_path, operator="Operator One",
+            printed_identity="SMART-CARD-1", status="Destroyed",
+            evidence_reference="photo-smart-1",
+        )
+        report = reports.load(cleared.report_path)
+        assert outcome["destruction_status"] == "Destroyed"
+        assert report["status"] == "completed_clear"
+        assert report["associated_smart_card"]["identity"] == "SMART-CARD-1"
+        assert report["smart_card_outcomes"] == [outcome]
+        assert not [item for _path, item in reports.list_reports(level="Destroy")]
+        with pytest.raises(EraseError, match="already attested"):
+            record_associated_smart_card_outcome(
+                reports, cleared.report_path, operator="Operator One",
+                printed_identity="SMART-CARD-1", status="Unknown",
+                evidence_reference="",
+            )
 
 
 def test_unattached_media_records_clear_exception_without_claiming_clear():
@@ -431,8 +524,103 @@ def test_known_cfast_reader_cannot_clear_by_reader_identity_alone():
     with tempfile.TemporaryDirectory() as folder:
         protected, reports = stores(folder)
         reader = disk(model="SanDisk CFast SDDR-299")
-        with pytest.raises(EraseError, match="reader identity"):
+        with pytest.raises(EraseError, match="card identity"):
             clear_with_fakes(
                 reader, protected, reports, inventory=lambda: [disk(0), reader],
             )
         assert not list(reports.root.glob("*.json"))
+
+
+def test_windows_sat_identity_uses_only_ata_identify(tmp_path, monkeypatch):
+    executable = tmp_path / "smartctl.exe"
+    executable.write_bytes(b"synthetic executable")
+    monkeypatch.setattr(erase_module, "SMARTCTL_EXE", executable)
+    commands = []
+    payload = {
+        "smartctl": {"exit_status": 0}, "model_name": "CFast 3ME4",
+        "serial_number": "YCA12403180091506", "firmware_version": "L19325G",
+        "user_capacity": {"bytes": 4096},
+    }
+
+    def run(command, **kwargs):
+        commands.append((command, kwargs))
+        return SimpleNamespace(returncode=0, stdout=json.dumps(payload))
+
+    monkeypatch.setattr(erase_module.subprocess, "run", run)
+    reader = disk(model="SanDisk CFast SDDR-299")
+    media = identify_cfast_media(reader)
+    assert media == EraseMediaIdentity("CFast 3ME4", "YCA12403180091506", "L19325G", 4096)
+    assert commands[0][0][1:] == ["--json", "-i", "-d", "sat", "/dev/pd3"]
+    assert commands[0][1]["timeout"] == 15
+    payload["user_capacity"]["bytes"] = 8192
+    with pytest.raises(EraseError, match="capacity"):
+        identify_cfast_media(reader)
+    payload["user_capacity"] = None
+    with pytest.raises(EraseError, match="incomplete"):
+        identify_cfast_media(reader)
+
+
+def test_cfast_clear_pins_card_and_blocks_swap_before_first_write():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        reader = disk(model="SanDisk CFast SDDR-299")
+        media = EraseMediaIdentity("CFast 3ME4", "CARD-ONE", "L19325G", 4096)
+        seen = []
+
+        def same_card(_disk):
+            seen.append("identify")
+            return media
+
+        result, data, _events = clear_with_fakes(
+            reader, protected, reports, inventory=lambda: [disk(0), reader],
+            media=media, media_probe=same_card,
+        )
+        assert result.status == "completed_clear"
+        assert data == bytes(4096)
+        assert len(seen) >= 3
+        assert reports.load(result.report_path)["target"]["media_identity"]["serial"] == "CARD-ONE"
+        with pytest.raises(EraseError, match="different disk"):
+            prepare_destroy(
+                reader, protected, reports, confirmed_disk_number=3,
+                operator="Operator One", clear_report_path=result.report_path,
+                continuity_confirmed=True, inventory_provider=lambda: [disk(0), reader],
+                expected_media_identity=replace(media, serial="CARD-TWO"),
+                media_probe=lambda _disk: replace(media, serial="CARD-TWO"),
+            )
+        pending = prepare_destroy(
+            reader, protected, reports, confirmed_disk_number=3,
+            operator="Operator One", clear_report_path=result.report_path,
+            continuity_confirmed=True, inventory_provider=lambda: [disk(0), reader],
+            expected_media_identity=media, media_probe=lambda _disk: media,
+        )
+        assert reports.load(pending.report_path)["target"]["media_identity"]["serial"] == "CARD-ONE"
+        with pytest.raises(EraseError, match="CFast serial"):
+            record_clear_health_review(
+                reports, result.report_path, operator="Operator One",
+                observed_identity="Other card", health_status="Good",
+                reallocated_raw="0", evidence_reference="screenshot",
+                identity_match_attested=True,
+            )
+
+        changed = bytearray(b"X" * 4096)
+        calls = 0
+
+        def swapped(_disk):
+            nonlocal calls
+            calls += 1
+            return media if calls < 3 else replace(media, serial="CARD-TWO")
+
+        with pytest.raises(EraseError, match="identity changed"):
+            run_clear(
+                reader, protected, reports, confirmed_disk_number=3,
+                operator="Operator One", media_label="Synthetic software v1",
+                should_cancel=lambda: False,
+                inventory_provider=lambda: [disk(0), reader],
+                isolate_provider=lambda *_args, **_kwargs: FakeLease(),
+                disk_factory=lambda _path, write=False: FakeDisk(changed, write=write),
+                flush_provider=lambda _disk: None, bridge_probe=lambda: False,
+                expected_media_identity=media, media_probe=swapped,
+            )
+        assert changed == b"X" * 4096
+        statuses = [report["status"] for _path, report in reports.list_reports()]
+        assert "failed_before_change" in statuses

@@ -15,9 +15,10 @@ from ttkbootstrap.constants import DISABLED, END, EW, NORMAL, NSEW, W
 from clone_worker import CloneStatus
 from erase_report import EraseReportStore
 from erase_worker import (
-    EraseError, EraseLevel, EraseWorker, attest_destroy, erase_media_identity_issue,
-    prepare_failed_clear_destroy,
-    prepare_unattached_destroy, record_clear_health_review, verified_clear_report,
+    EraseError, EraseLevel, EraseMediaIdentity, EraseWorker, attest_destroy,
+    identify_cfast_media, is_cfast_reader, prepare_failed_clear_destroy,
+    prepare_unattached_destroy, record_associated_smart_card_outcome,
+    record_clear_health_review, verified_clear_report,
 )
 from guarded_flash_safety import (
     DiskIdentity,
@@ -44,9 +45,10 @@ class GuardedMultiEraseFrame(ttk.Frame):
         self._job_pending = False
         self._job_results: queue.Queue[tuple[bool, object]] = queue.Queue(maxsize=1)
         self._disks: list[DiskIdentity] = []
+        self._media_by_slot: list[EraseMediaIdentity | None] = []
         self._slots: list[SlotWidget] = []
         self._workers: dict[int, EraseWorker] = {}
-        self._queue: list[tuple[int, EraseLevel, str, int, Path | None]] = []
+        self._queue: list[tuple[int, EraseLevel, str, int, Path | None, EraseMediaIdentity | None, str, str, str]] = []
         self._reports_by_slot: dict[tuple[int, EraseLevel], Path] = {}
         self._destroyed_slots: set[int] = set()
         self._records_window: tk.Toplevel | None = None
@@ -147,7 +149,11 @@ class GuardedMultiEraseFrame(ttk.Frame):
         slots_frame.grid(row=3, column=0, sticky=NSEW, pady=(0, 8))
         slots_frame.columnconfigure(0, weight=1)
         slots_frame.rowconfigure(0, weight=1)
-        self._slots_canvas = tk.Canvas(slots_frame, height=220, highlightthickness=0)
+        colors = ttk.Style().colors
+        self._slots_canvas = tk.Canvas(
+            slots_frame, height=220, highlightthickness=0,
+            background=getattr(colors, "inputbg", colors.bg),
+        )
         self._slots_canvas.grid(row=0, column=0, sticky=NSEW)
         scrollbar = ttk.Scrollbar(slots_frame, orient="vertical", command=self._slots_canvas.yview)
         scrollbar.grid(row=0, column=1, sticky="ns")
@@ -171,6 +177,13 @@ class GuardedMultiEraseFrame(ttk.Frame):
             row=0, column=0, sticky=W, padx=6, pady=4,
         )
         self._log_box = ScrolledText(log_frame, height=8, state=tk.DISABLED, wrap=tk.WORD)
+        self._log_box.configure(
+            background=getattr(colors, "inputbg", colors.bg),
+            foreground=getattr(colors, "inputfg", colors.fg),
+            insertbackground=getattr(colors, "inputfg", colors.fg),
+            selectbackground=getattr(colors, "selectbg", colors.primary),
+            selectforeground=getattr(colors, "selectfg", colors.fg),
+        )
         self._log_box.grid(row=1, column=0, sticky=NSEW, padx=4, pady=(0, 4))
         self._on_level_change()
 
@@ -232,7 +245,20 @@ class GuardedMultiEraseFrame(ttk.Frame):
             self._set_status("Protected baseline is required before target selection.")
             return
         self._set_status("Refreshing guarded inventory…")
-        self._start_job(lambda: list_guarded_candidates(self._store), self._show_targets)
+        self._start_job(self._scan_targets, self._show_targets)
+
+    def _scan_targets(self):
+        rows = []
+        for decision in list_guarded_candidates(self._store):
+            media = None
+            issue = ""
+            if decision.eligible and is_cfast_reader(decision.disk):
+                try:
+                    media = identify_cfast_media(decision.disk)
+                except EraseError as exc:
+                    issue = str(exc)
+            rows.append((decision, media, issue))
+        return rows
 
     def _start_job(self, operation, done) -> None:
         self._job_pending = True
@@ -267,6 +293,7 @@ class GuardedMultiEraseFrame(ttk.Frame):
             slot.destroy()
         self._slots.clear()
         self._disks.clear()
+        self._media_by_slot.clear()
         self._reports_by_slot.clear()
         self._destroyed_slots.clear()
 
@@ -278,24 +305,26 @@ class GuardedMultiEraseFrame(ttk.Frame):
             saved = self._reports.list_reports()
         except Exception as exc:
             self._log(f"[Records] Saved report lookup unavailable: {exc}")
-        for decision in result:
+        for item in result:
+            decision, media, issue = item if isinstance(item, tuple) else (item, None, "")
             if not decision.eligible:
                 self._log(f"[Target] EXCLUDED {decision.disk.description}: "
                           + "; ".join(decision.reasons))
                 continue
-            media_issue = erase_media_identity_issue(decision.disk)
-            if media_issue:
-                self._log(f"[Target] EXCLUDED {decision.disk.description}: {media_issue}")
+            if is_cfast_reader(decision.disk) and media is None:
+                self._log(f"[Target] EXCLUDED {decision.disk.description}: "
+                          f"{issue or 'inserted card identity was not verified'}")
                 continue
             idx = len(self._disks)
             self._disks.append(decision.disk)
+            self._media_by_slot.append(media)
             for path, report in saved:
                 target = report.get("target")
                 if not isinstance(target, dict):
                     continue
                 if report.get("level") == EraseLevel.CLEAR.value:
                     try:
-                        verified_clear_report(decision.disk, self._reports, path)
+                        verified_clear_report(decision.disk, self._reports, path, media)
                     except EraseError:
                         continue
                     self._reports_by_slot.setdefault((idx, EraseLevel.CLEAR), path)
@@ -303,6 +332,11 @@ class GuardedMultiEraseFrame(ttk.Frame):
                       and target.get("stable_key") == decision.disk.stable_key
                       and target.get("descriptor_key") == decision.disk.descriptor_key
                       and target.get("disk_number") == decision.disk.disk_number
+                      and target.get("media_identity") == (
+                          {"model": media.model, "serial": media.serial,
+                           "firmware": media.firmware, "size_bytes": media.size_bytes}
+                          if media is not None else None
+                      )
                       and report.get("status") in (
                           "pending_physical_destruction", "operator_attested_destroyed",
                       )):
@@ -316,10 +350,17 @@ class GuardedMultiEraseFrame(ttk.Frame):
                 operation_label="Erasing", verify_label="Result",
             )
             row.grid(row=idx, column=0, sticky=EW, padx=4, pady=2)
-            row.set_drive(decision.disk.description)
+            row.set_drive(self._slot_description(idx))
             self._slots.append(row)
         self._on_level_change()
         self._set_status(f"{len(self._disks)} guarded target(s). Each requires typed authorization.")
+
+    def _slot_description(self, idx: int) -> str:
+        label = self._disks[idx].description
+        media = self._media_by_slot[idx]
+        if media is not None:
+            label += f" | Card: {media.model}, serial {media.serial}"
+        return label
 
     def _on_level_change(self, _event=None) -> None:
         level = EraseLevel(self._level_var.get())
@@ -344,7 +385,7 @@ class GuardedMultiEraseFrame(ttk.Frame):
             else:
                 row.set_actions(verify_label="Result", verify_enabled=has_result)
 
-    def _authorize(self, idx: int) -> tuple[int, EraseLevel, str, int, Path | None] | None:
+    def _authorize(self, idx: int) -> tuple[int, EraseLevel, str, int, Path | None, EraseMediaIdentity | None, str, str, str] | None:
         if not self._active or not self._baseline_ready or idx >= len(self._disks):
             return None
         level = EraseLevel(self._level_var.get())
@@ -358,31 +399,72 @@ class GuardedMultiEraseFrame(ttk.Frame):
             self._log("[Guarded] Enter the operator name before authorization.")
             return None
         disk = self._disks[idx]
+        media = self._media_by_slot[idx]
         clear_path = None
         if level == EraseLevel.DESTROY:
             clear_path = self._reports_by_slot.get((idx, EraseLevel.CLEAR))
             try:
-                clear = verified_clear_report(disk, self._reports, clear_path)
+                clear = verified_clear_report(disk, self._reports, clear_path, media)
             except EraseError as exc:
                 self._log(f"[Disk {disk.disk_number}] Prepare Destroy denied: {exc}")
+                return None
+        label = ""
+        label_evidence = ""
+        smart_card_identity = ""
+        if level == EraseLevel.CLEAR:
+            label = simpledialog.askstring(
+                "Record Media Label",
+                f"Disk {disk.disk_number}: enter the software name, version, and identifiers "
+                "printed on the media label. This text will be saved in the Clear report.",
+                parent=self.winfo_toplevel(),
+            )
+            if label is None or not label.strip():
+                self._log(f"[Disk {disk.disk_number}] Clear denied: media label is required.")
+                return None
+            label_evidence = simpledialog.askstring(
+                "Label Evidence",
+                "Enter a photo or inventory reference for this label (optional). "
+                "Keep the referenced photo with your records.",
+                parent=self.winfo_toplevel(),
+            )
+            if label_evidence is None:
+                self._log(f"[Disk {disk.disk_number}] Clear authorization cancelled.")
+                return None
+            smart_card_identity = simpledialog.askstring(
+                "Matching Smart Card",
+                "Enter the game ID and any other printed ID on the matching smart card, "
+                "if this media is part of a set (optional). Its destruction will be recorded separately.",
+                parent=self.winfo_toplevel(),
+            )
+            if smart_card_identity is None:
+                self._log(f"[Disk {disk.disk_number}] Clear authorization cancelled.")
                 return None
         message = (
             f"{level.value} - Disk {disk.disk_number}\n{disk.description}\n"
             f"Stable identity: {disk.stable_key}\n\n"
+            + (f"Inserted card: {media.model}, serial {media.serial}, "
+               f"firmware {media.firmware}\n\n" if media is not None else "")
+            + (f"Recorded media label: {label.strip()}\n\n" if level == EraseLevel.CLEAR else "")
+            + (f"Matching smart card: {smart_card_identity.strip()}\n\n"
+               if smart_card_identity.strip() else "")
             + ("This will overwrite every user-addressable byte on the selected disk."
                if level == EraseLevel.CLEAR else
                f"Verified Clear: {clear['attempt_id']} at {clear['completed_utc']}. "
                "Confirm this media has not been written to or reused since that Clear. "
                "This records a pending physical-destruction handoff; it does not erase the disk.")
-            + f"\n\nType disk number {disk.disk_number} to authorize:"
+            + (f"\n\nType '{disk.disk_number} {media.serial}' to authorize:"
+               if media is not None else
+               f"\n\nType disk number {disk.disk_number} to authorize:")
         )
         entered = simpledialog.askstring(
             f"Authorize {level.value}", message, parent=self.winfo_toplevel(),
         )
-        if entered is None or entered.strip() != str(disk.disk_number):
+        expected_entry = f"{disk.disk_number} {media.serial}" if media is not None else str(disk.disk_number)
+        if entered is None or entered.strip() != expected_entry:
             self._log(f"[Disk {disk.disk_number}] Authorization declined or incorrect.")
             return None
-        return idx, level, operator, disk.disk_number, clear_path
+        return (idx, level, operator, disk.disk_number, clear_path, media,
+                label, label_evidence, smart_card_identity)
 
     def _start_slot(self, idx: int) -> None:
         if idx in self._workers or any(item[0] == idx for item in self._queue):
@@ -407,7 +489,8 @@ class GuardedMultiEraseFrame(ttk.Frame):
 
     def _drain(self) -> None:
         while self._queue and len(self._workers) < self._max_concurrent:
-            idx, level, operator, number, clear_path = self._queue.pop(0)
+            (idx, level, operator, number, clear_path, media, label,
+             label_evidence, smart_card_identity) = self._queue.pop(0)
             disk = self._disks[idx]
             if self._reports is None:
                 try:
@@ -421,6 +504,10 @@ class GuardedMultiEraseFrame(ttk.Frame):
                 on_progress=lambda phase, done, total, i=idx: self._progress(i, phase, done, total),
                 on_done=lambda result, error, i=idx: self._done(i, result, error),
                 clear_report_path=clear_path,
+                media_identity=media,
+                media_label=label,
+                label_evidence_reference=label_evidence,
+                associated_smart_card_identity=smart_card_identity,
             )
             self._workers[idx] = worker
             self._slots[idx].set_status(CloneStatus.RUNNING)
@@ -459,7 +546,7 @@ class GuardedMultiEraseFrame(ttk.Frame):
         queued = [item for item in self._queue if item[0] == idx]
         if queued:
             self._queue = [item for item in self._queue if item[0] != idx]
-            self._slots[idx].set_drive(self._disks[idx].description)
+            self._slots[idx].set_drive(self._slot_description(idx))
             self._on_level_change()
         worker = self._workers.get(idx)
         if worker is not None:
@@ -475,7 +562,7 @@ class GuardedMultiEraseFrame(ttk.Frame):
             self._log(f"[Disk {self._disks[idx].disk_number}] Stop requested.")
         for idx in queued_slots:
             if idx not in self._workers:
-                self._slots[idx].set_drive(self._disks[idx].description)
+                self._slots[idx].set_drive(self._slot_description(idx))
         self._on_level_change()
         self._notify_busy()
 
@@ -498,7 +585,7 @@ class GuardedMultiEraseFrame(ttk.Frame):
             return
         window = tk.Toplevel(self)
         window.title("Destruction Records")
-        window.geometry("940x900")
+        window.geometry("940x830")
         window.columnconfigure(0, weight=1)
         window.rowconfigure(1, weight=1)
         self._records_window = window
@@ -508,7 +595,7 @@ class GuardedMultiEraseFrame(ttk.Frame):
         ).grid(row=0, column=0, sticky=EW, padx=10, pady=8)
         self._records_tree = ttk.Treeview(
             window, columns=("target", "level", "clear", "status", "created"),
-            show="headings", height=9,
+            show="headings", height=3,
         )
         for key, label, width in (
             ("target", "Media", 240), ("level", "Level", 80),
@@ -526,7 +613,7 @@ class GuardedMultiEraseFrame(ttk.Frame):
         self._records_tree.bind("<<TreeviewSelect>>", self._show_record_detail)
 
         attestation = ttk.LabelFrame(
-            window, text="Record completed physical destruction — procedure is operator entered",
+            window, text="Record media destruction and matching smart card outcome",
         )
         attestation.grid(row=3, column=0, sticky=EW, padx=10, pady=6)
         attestation.columnconfigure(1, weight=1)
@@ -538,6 +625,9 @@ class GuardedMultiEraseFrame(ttk.Frame):
             "evidence": ttk.StringVar(),
             "media_identity": ttk.StringVar(),
             "procedure_source": ttk.StringVar(),
+            "associated_smart_card_status": ttk.StringVar(value="Unknown"),
+            "associated_smart_card_identity": ttk.StringVar(),
+            "associated_smart_card_evidence": ttk.StringVar(),
         }
         for row, (key, label) in enumerate((
             ("method", "Method"), ("performed_by", "Performed by"),
@@ -546,36 +636,48 @@ class GuardedMultiEraseFrame(ttk.Frame):
             ("evidence", "Evidence or disposal reference"),
             ("media_identity", "Physical media manufacturer / model / ID"),
             ("procedure_source", "Manufacturer or internal procedure reference (if any)"),
+            ("associated_smart_card_status", "Associated smart card status"),
+            ("associated_smart_card_identity", "Matching smart card game ID / printed ID"),
+            ("associated_smart_card_evidence", "Smart card destruction evidence reference"),
         )):
-            ttk.Label(attestation, text=label).grid(row=row, column=0, sticky=W, padx=6, pady=3)
+            ttk.Label(attestation, text=label).grid(row=row, column=0, sticky=W, padx=6, pady=2)
             if key == "method":
                 editor = ttk.Combobox(
                     attestation, textvariable=self._destroy_fields[key],
                     values=("Fragmented into pieces", "Shredded", "Other documented method"),
                 )
+            elif key == "associated_smart_card_status":
+                editor = ttk.Combobox(
+                    attestation, textvariable=self._destroy_fields[key], state="readonly",
+                    values=("Unknown", "Not destroyed", "Destroyed", "Not applicable"),
+                )
             else:
                 editor = ttk.Entry(attestation, textvariable=self._destroy_fields[key])
-            editor.grid(row=row, column=1, sticky=EW, padx=6, pady=3)
+            editor.grid(row=row, column=1, sticky=EW, padx=6, pady=2)
         ttk.Label(attestation, text="Procedure/instructions used").grid(
-            row=7, column=0, sticky=W, padx=6, pady=3,
+            row=10, column=0, sticky=W, padx=6, pady=3,
         )
-        self._procedure_text = tk.Text(attestation, height=3, wrap=tk.WORD)
-        self._procedure_text.grid(row=7, column=1, sticky=EW, padx=6, pady=3)
+        self._procedure_text = tk.Text(attestation, height=2, wrap=tk.WORD)
+        self._procedure_text.grid(row=10, column=1, sticky=EW, padx=6, pady=3)
         ttk.Label(
             attestation, text="No manufacturer-specific procedure is verified for this model; "
                               "an empty source is recorded as unverified.", wraplength=790,
-        ).grid(row=8, column=0, columnspan=2, sticky=W, padx=6, pady=3)
+        ).grid(row=11, column=0, columnspan=2, sticky=W, padx=6, pady=3)
         ttk.Button(attestation, text="Attest Selected Record", bootstyle="danger-outline",
                    command=self._attest_selected_record).grid(
-            row=9, column=1, sticky=W, padx=6, pady=8,
+            row=12, column=1, sticky=W, padx=6, pady=8,
+        )
+        ttk.Button(attestation, text="Record Smart Card Outcome", bootstyle="warning-outline",
+                   command=self._record_smart_card_outcome).grid(
+            row=12, column=0, sticky=W, padx=6, pady=8,
         )
         ttk.Button(attestation, text="Prepare From Failed Clear", bootstyle="warning-outline",
                    command=self._prepare_failed_clear).grid(
-            row=10, column=1, sticky=W, padx=6, pady=(0, 8),
+            row=13, column=1, sticky=W, padx=6, pady=(0, 8),
         )
         ttk.Button(attestation, text="Review Selected Clear Health", bootstyle="info-outline",
                    command=self._review_selected_clear).grid(
-            row=10, column=0, sticky=W, padx=6, pady=(0, 8),
+            row=13, column=0, sticky=W, padx=6, pady=(0, 8),
         )
 
         unattached = ttk.LabelFrame(window, text="Media with no usable computer interface")
@@ -645,6 +747,30 @@ class GuardedMultiEraseFrame(ttk.Frame):
         clear = report.get("clear_before_destroy", {})
         if not isinstance(clear, dict):
             clear = {}
+        target = report.get("target", {})
+        card = target.get("media_identity") if isinstance(target, dict) else None
+        card_text = (
+            f" | Card: {card.get('model')} / {card.get('serial')} / {card.get('firmware')}"
+            if isinstance(card, dict) else ""
+        )
+        media_label = report.get("media_label")
+        label_text = media_label.get("text", "") if isinstance(media_label, dict) else ""
+        label_reference = (
+            media_label.get("evidence_reference") if isinstance(media_label, dict) else None
+        )
+        label_reference_text = f" | Label photo/reference: {label_reference}" if label_reference else ""
+        linked_smart_card = report.get("associated_smart_card")
+        linked_smart_card_id = (
+            linked_smart_card.get("identity") if isinstance(linked_smart_card, dict) else None
+        )
+        self._destroy_fields["associated_smart_card_identity"].set(linked_smart_card_id or "")
+        self._destroy_fields["associated_smart_card_status"].set("Unknown")
+        self._destroy_fields["associated_smart_card_evidence"].set("")
+        smart_card_text = (
+            f" | Matching smart card: {linked_smart_card_id} "
+            f"({linked_smart_card.get('destruction_status', 'Unknown')})"
+            if linked_smart_card_id and isinstance(linked_smart_card, dict) else ""
+        )
         if report.get("level") == EraseLevel.CLEAR.value:
             reviews = report.get("health_reviews", [])
             health = reviews[-1].get("health_status", "unknown") if reviews else "not reviewed"
@@ -652,7 +778,8 @@ class GuardedMultiEraseFrame(ttk.Frame):
                 f"Clear attempt {report.get('attempt_id')} | {report.get('status')} | "
                 f"written {report.get('bytes_written', 0)} bytes | "
                 f"verified {report.get('bytes_verified', 0)} bytes | "
-                f"CrystalDiskInfo: {health}"
+                f"CrystalDiskInfo: {health}{card_text}\n"
+                f"Media label: {label_text or 'not recorded'}{smart_card_text}{label_reference_text}"
             )
             return
         summary = (
@@ -661,6 +788,17 @@ class GuardedMultiEraseFrame(ttk.Frame):
         )
         if clear.get("reason"):
             summary += f" | Clear exception: {clear['reason']}"
+        summary += (
+            f"{card_text} | Media label: {label_text or 'not recorded'}"
+            f"{smart_card_text}{label_reference_text}"
+        )
+        destruction = report.get("destruction")
+        if isinstance(destruction, dict):
+            smart_card = destruction.get("associated_smart_card")
+            if isinstance(smart_card, dict):
+                summary += f" | Associated smart card: {smart_card.get('status', 'Unknown')}"
+                if smart_card.get("evidence_reference"):
+                    summary += f" ({smart_card['evidence_reference']})"
         self._record_detail.set(summary)
 
     def _prepare_failed_clear(self) -> None:
@@ -701,6 +839,38 @@ class GuardedMultiEraseFrame(ttk.Frame):
         if report.get("level") == EraseLevel.CLEAR.value:
             self._open_health_review(path)
 
+    def _record_smart_card_outcome(self) -> None:
+        selected = self._records_tree.selection()
+        if not selected:
+            return
+        path, report = self._record_rows[selected[0]]
+        if report.get("level") != EraseLevel.CLEAR.value:
+            messagebox.showerror(
+                "Select Clear Record", "Select the CFast Clear record for this matching set.",
+                parent=self._records_window,
+            )
+            return
+        fields = {key: value.get() for key, value in self._destroy_fields.items()}
+        if fields["associated_smart_card_status"] == "Destroyed" and not messagebox.askyesno(
+            "Attest Smart Card Destruction",
+            "Confirm the separately identified smart card has been destroyed. "
+            "The CFast Clear result does not establish this.",
+            icon="warning", parent=self._records_window,
+        ):
+            return
+        try:
+            outcome = record_associated_smart_card_outcome(
+                self._reports, path, operator=self._operator_var.get(),
+                printed_identity=fields["associated_smart_card_identity"],
+                status=fields["associated_smart_card_status"],
+                evidence_reference=fields["associated_smart_card_evidence"],
+            )
+        except Exception as exc:
+            messagebox.showerror("Smart Card Record Failed", str(exc), parent=self._records_window)
+            return
+        self._log(f"[Smart Card] {outcome['destruction_status']} recorded with Clear {path}")
+        self._refresh_records(path)
+
     def _open_health_review(self, path: Path) -> None:
         try:
             report = self._reports.load(path)
@@ -719,10 +889,16 @@ class GuardedMultiEraseFrame(ttk.Frame):
         target = report.get("target", {})
         if not isinstance(target, dict):
             target = {}
+        card = target.get("media_identity")
+        card_label = (
+            f"Card {card.get('model')} serial {card.get('serial')} firmware {card.get('firmware')}"
+            if isinstance(card, dict) else "No separate card identity"
+        )
         ttk.Label(
             window,
             text=f"Clear: {report.get('status')} | Disk {target.get('disk_number')} "
                  f"{target.get('model')} | {target.get('serial')}\n"
+                 f"{card_label}\n"
                  f"Report: {path}\n"
                  "Compare the CrystalDiskInfo model/serial with this target. "
                  "Health does not change Clear into Purge or Destroy.",
@@ -846,6 +1022,9 @@ class GuardedMultiEraseFrame(ttk.Frame):
                 media_identity=fields["media_identity"],
                 procedure_text=self._procedure_text.get("1.0", END),
                 procedure_source=fields["procedure_source"],
+                associated_smart_card_status=fields["associated_smart_card_status"],
+                associated_smart_card_identity=fields["associated_smart_card_identity"],
+                associated_smart_card_evidence=fields["associated_smart_card_evidence"],
             )
         except Exception as exc:
             messagebox.showerror("Attestation Failed", str(exc), parent=self._records_window)
