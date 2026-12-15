@@ -22,6 +22,7 @@ from guarded_flash_safety import DiskIdentity
 from guarded_restore import GuardedImagePlan
 from odinm_version import VERSION_TEXT
 from ui.guarded_single_flash import GuardedSingleFlashFrame, MODE_GUARDED, MODE_MULTI
+from ui.guarded_multi_erase import GuardedMultiEraseFrame, MODE_ERASE
 from ui.slot_widget import SlotWidget
 
 NUM_SLOTS = 5
@@ -94,6 +95,7 @@ class MainWindow(ttk.Frame):
         self._displayed_disk_nums: dict[int, int | None] = {}
         self._image_var = ttk.StringVar(value=config.get_last_image())
         self._multi_widgets: tuple[tk.Widget, ...] = ()
+        self._active_mode = MODE_MULTI
         self._init_callbacks()
         self._build()
 
@@ -148,7 +150,10 @@ class MainWindow(ttk.Frame):
 
     @property
     def guarded_busy(self) -> bool:
-        return self._guarded_frame.busy
+        return self._guarded_frame.busy or self._erase_frame.busy
+
+    def stop_guarded_erase_and_join(self) -> None:
+        self._erase_frame.stop_all_and_join()
 
     def guarded_log(self, text: str, *, warning: bool = False) -> None:
         self._guarded_frame.append_log(text, warning=warning)
@@ -272,6 +277,12 @@ class MainWindow(ttk.Frame):
         )
         self._guarded_frame.grid(row=1, column=0, rowspan=5, sticky=NSEW)
         self._guarded_frame.grid_remove()
+        self._erase_frame = GuardedMultiEraseFrame(
+            self, max_concurrent=self._config.get_max_concurrent(),
+            on_busy_change=self._on_guarded_busy_change,
+        )
+        self._erase_frame.grid(row=1, column=0, rowspan=5, sticky=NSEW)
+        self._erase_frame.grid_remove()
 
     def _build_mode_selector(self):
         self._mode_frame = ttk.LabelFrame(self, text="Operation Mode")  # type: ignore[attr-defined]
@@ -283,41 +294,55 @@ class MainWindow(ttk.Frame):
             self._mode_frame,
             textvariable=self._mode_var,
             state="readonly",
-            values=(MODE_MULTI, MODE_GUARDED),
+            values=(MODE_MULTI, MODE_GUARDED, MODE_ERASE),
         )
         self._mode_combo.grid(row=0, column=1, sticky=EW, padx=(0, 8), pady=6)
         self._mode_combo.bind("<<ComboboxSelected>>", self._on_mode_change)
 
     def _on_mode_change(self, _event=None):
         requested = self._mode_var.get()
-        if requested == MODE_GUARDED:
+        previous = self._active_mode
+        if requested == previous:
+            return
+        current_guarded = (
+            self._guarded_frame if previous == MODE_GUARDED else
+            self._erase_frame if previous == MODE_ERASE else None
+        )
+        if current_guarded is not None and current_guarded.busy:
+            self._mode_var.set(previous)
+            messagebox.showwarning(
+                "Guarded operation active",
+                "Wait for the guarded operation or inventory refresh to finish.",
+                parent=self,
+            )
+            return
+        if requested not in (MODE_MULTI, MODE_GUARDED, MODE_ERASE):
+            self._mode_var.set(previous)
+            return
+        if previous == MODE_MULTI and requested != MODE_MULTI:
             allowed, reason = self.on_request_guarded_mode()
             if not allowed:
-                self._mode_var.set(MODE_MULTI)
-                messagebox.showwarning("Cannot enter Guarded Single Flash", reason, parent=self)
+                self._mode_var.set(previous)
+                messagebox.showwarning("Cannot enter guarded mode", reason, parent=self)
                 return
             self.on_guarded_mode_entered()
             for widget in self._multi_widgets:
                 widget.grid_remove()
-            self._guarded_frame.grid()
-            self._guarded_frame.activate()
-            return
-        if self._guarded_frame.busy:
-            self._mode_var.set(MODE_GUARDED)
-            messagebox.showwarning(
-                "Guarded operation active",
-                "Wait for the guarded refresh, validation, write, or verification to finish.",
-                parent=self,
-            )
-            return
-        self._guarded_frame.deactivate()
-        self._guarded_frame.grid_remove()
-        for widget in self._multi_widgets:
-            widget.grid()
-        self.on_multi_mode_entered()
+        if current_guarded is not None:
+            current_guarded.deactivate()
+            current_guarded.grid_remove()
+        if requested == MODE_MULTI:
+            for widget in self._multi_widgets:
+                widget.grid()
+            self.on_multi_mode_entered()
+        else:
+            next_guarded = self._guarded_frame if requested == MODE_GUARDED else self._erase_frame
+            next_guarded.grid()
+            next_guarded.activate()
+        self._active_mode = requested
 
     def _on_guarded_busy_change(self, busy: bool):
-        self._mode_combo.configure(state=DISABLED if busy else "readonly")
+        self._mode_combo.configure(state=DISABLED if self.guarded_busy else "readonly")
 
     def _build_menu(self):
         menubar = tk.Menu(self._root_win)
