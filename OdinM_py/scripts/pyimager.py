@@ -81,7 +81,9 @@ _k32.CloseHandle.argtypes = [wintypes.HANDLE]
 
 def _err(msg):
     e = ctypes.get_last_error()
-    return OSError(f"{msg} (err={e}: {ctypes.FormatError(e)})")
+    error = OSError(f"{msg} (err={e}: {ctypes.FormatError(e)})")
+    error.winerror = e
+    return error
 
 
 class Win32Disk:

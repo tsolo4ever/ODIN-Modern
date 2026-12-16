@@ -118,7 +118,8 @@ class FakeLease:
 
 
 def clear_with_fakes(expected, protected, reports, *, inventory=None, cancel=None, data=None,
-                     media=None, media_probe=None, fake_disk_type=FakeDisk):
+                     media=None, media_probe=None, fake_disk_type=FakeDisk,
+                     retry_wait=lambda _seconds: None):
     data = data if data is not None else bytearray(b"X" * 4096)
     events = []
 
@@ -141,6 +142,7 @@ def clear_with_fakes(expected, protected, reports, *, inventory=None, cancel=Non
         flush_provider=lambda _disk: events.append("flush"),
         bridge_probe=lambda: False,
         expected_media_identity=media,
+        retry_wait=retry_wait,
         **({"media_probe": media_probe} if media_probe is not None else {}),
     )
     return outcome, data, events
@@ -696,3 +698,132 @@ def test_cfast_clear_pins_card_and_blocks_swap_before_first_write():
         assert changed == b"X" * 4096
         statuses = [report["status"] for _path, report in reports.list_reports()]
         assert "failed_before_change" in statuses
+
+
+def test_first_write_not_ready_reisolates_and_revalidates_before_retry():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        reader = disk(model="SanDisk CFast SDDR-299")
+        media = EraseMediaIdentity("CFast 3ME4", "CARD-ONE", "L19325G", 4096)
+        write_calls = []
+        identity_checks = []
+
+        class TransientDisk(FakeDisk):
+            def write(self, block):
+                write_calls.append(len(block))
+                if len(write_calls) == 1:
+                    error = OSError("synthetic device not ready")
+                    error.winerror = 21
+                    raise error
+                return super().write(block)
+
+        def probe(_disk):
+            identity_checks.append("identified")
+            return media
+
+        result, data, events = clear_with_fakes(
+            reader, protected, reports, inventory=lambda: [disk(0), reader],
+            media=media, media_probe=probe, fake_disk_type=TransientDisk,
+        )
+        assert result.status == "completed_clear"
+        assert data == bytes(4096)
+        assert write_calls == [4096, 4096]
+        assert events == ["isolate", "write_open", "isolate", "write_open", "flush", "read_open"]
+        assert len(identity_checks) >= 5
+        report = reports.load(result.report_path)
+        assert report["bytes_written"] == report["bytes_verified"] == 4096
+        assert report["write_retries"][0]["offset"] == 0
+        assert "device not ready" in report["write_retries"][0]["error"]
+
+
+def test_first_write_not_ready_blocks_changed_card_before_retry():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        reader = disk(model="SanDisk CFast SDDR-299")
+        media = EraseMediaIdentity("CFast 3ME4", "CARD-ONE", "L19325G", 4096)
+        data = bytearray(b"X" * 4096)
+        write_calls = []
+        identity_checks = 0
+
+        class TransientDisk(FakeDisk):
+            def write(self, block):
+                write_calls.append(len(block))
+                error = OSError("synthetic device not ready")
+                error.winerror = 21
+                raise error
+
+        def probe(_disk):
+            nonlocal identity_checks
+            identity_checks += 1
+            return media if identity_checks < 4 else replace(media, serial="CARD-TWO")
+
+        with pytest.raises(EraseError, match="identity changed"):
+            clear_with_fakes(
+                reader, protected, reports, inventory=lambda: [disk(0), reader],
+                data=data, media=media, media_probe=probe, fake_disk_type=TransientDisk,
+            )
+        assert write_calls == [4096]
+        assert data == b"X" * 4096
+        report = reports.list_reports()[0][1]
+        assert report["status"] == "partial_or_unknown"
+        assert report["bytes_written"] == report["bytes_verified"] == 0
+
+
+def test_repeated_first_write_not_ready_stays_indeterminate():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        reader = disk(model="SanDisk CFast SDDR-299")
+        media = EraseMediaIdentity("CFast 3ME4", "CARD-ONE", "L19325G", 4096)
+        writes = []
+
+        class UnreadyDisk(FakeDisk):
+            def write(self, block):
+                writes.append(len(block))
+                error = OSError("synthetic device not ready")
+                error.winerror = 21
+                raise error
+
+        with pytest.raises(EraseError, match="device not ready"):
+            clear_with_fakes(
+                reader, protected, reports, inventory=lambda: [disk(0), reader],
+                media=media, media_probe=lambda _disk: media, fake_disk_type=UnreadyDisk,
+            )
+        assert writes == [4096, 4096]
+        report = reports.list_reports()[0][1]
+        assert report["status"] == "partial_or_unknown"
+        assert report["bytes_written"] == report["bytes_verified"] == 0
+        assert len(report["write_retries"]) == 1
+
+
+def test_cancel_during_first_write_retry_does_not_reopen_target():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        reader = disk(model="SanDisk CFast SDDR-299")
+        media = EraseMediaIdentity("CFast 3ME4", "CARD-ONE", "L19325G", 4096)
+        stopped = False
+
+        class UnreadyDisk(FakeDisk):
+            def write(self, _block):
+                error = OSError("synthetic device not ready")
+                error.winerror = 21
+                raise error
+
+        def stop_during_wait(_seconds):
+            nonlocal stopped
+            stopped = True
+
+        result, _data, events = clear_with_fakes(
+            reader, protected, reports, inventory=lambda: [disk(0), reader],
+            media=media, media_probe=lambda _disk: media, fake_disk_type=UnreadyDisk,
+            cancel=lambda: stopped, retry_wait=stop_during_wait,
+        )
+        assert result.status == "partial_or_unverified"
+        assert events == ["isolate", "write_open"]
+        assert reports.load(result.report_path)["bytes_written"] == 0
+
+
+def test_windows_error_exposes_code_for_guarded_retry(monkeypatch):
+    monkeypatch.setattr(erase_module.pyimager.ctypes, "get_last_error", lambda: 21)
+    error = erase_module.pyimager._err("synthetic write failure")
+    assert error.winerror == 21
+    assert "err=21" in str(error)

@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -178,6 +179,7 @@ def run_clear(
     bridge_probe: Callable[[], bool] = wsl_bridge_running,
     expected_media_identity: EraseMediaIdentity | None = None,
     media_probe: Callable[[DiskIdentity], EraseMediaIdentity] = identify_cfast_media,
+    retry_wait: Callable[[float], None] = time.sleep,
 ) -> EraseResult:
     if confirmed_disk_number != expected.disk_number:
         raise EraseError("typed disk number does not match the selected disk")
@@ -229,41 +231,75 @@ def run_clear(
             lease.validate(current)
             report["status"] = "in_progress_or_interrupted"
             reports.save(current, report)
-            with disk_factory(current.raw_device_path, write=True) as target:
-                if target.size != current.size_bytes or target.size <= 0:
-                    raise EraseError("target capacity changed before write access")
-                if expected_media_identity is not None:
-                    revalidate_erase_target(
+            for attempt in range(2):
+                if attempt and should_cancel():
+                    break
+                if attempt:
+                    current = revalidate_erase_target(
                         expected, store, inventory_provider=inventory_provider,
                         expected_media_identity=expected_media_identity, media_probe=media_probe,
                     )
-                sector = target.sector_size
-                if sector <= 0 or target.size % sector:
-                    raise EraseError("target capacity is not sector-aligned")
-                try:
-                    adapter_limit = target.adapter_max_transfer_bytes
-                except (AttributeError, OSError) as exc:
-                    if is_cfast_reader(current):
-                        raise EraseError("CFast adapter transfer limit cannot be verified") from exc
-                    adapter_limit = CHUNK_BYTES
-                if not isinstance(adapter_limit, int) or adapter_limit < sector:
-                    raise EraseError("storage adapter transfer limit is smaller than a sector")
-                chunk_size = min(CHUNK_BYTES, adapter_limit) // sector * sector
-                report["transfer_bytes"] = chunk_size
-                zeros = bytes(chunk_size)
-                target.seek(0)
-                while report["bytes_written"] < target.size:
-                    if should_cancel():
-                        break
-                    block = zeros[:min(chunk_size, target.size - report["bytes_written"])]
-                    write_attempted = True
-                    count = target.write(block)
-                    if count != len(block):
-                        raise EraseError("short target write", target_may_be_changed=True)
-                    report["bytes_written"] += count
-                    on_progress("write", report["bytes_written"], target.size)
-                if write_attempted:
-                    flush_provider(target)
+                    lease = isolate_provider(
+                        current, "", allow_fixed=True, target_provider=target_provider,
+                    )
+                    current = revalidate_erase_target(
+                        expected, store, inventory_provider=inventory_provider,
+                        expected_media_identity=expected_media_identity, media_probe=media_probe,
+                    )
+                    lease.validate(current)
+                first_write_not_ready = False
+                with disk_factory(current.raw_device_path, write=True) as target:
+                    if target.size != current.size_bytes or target.size <= 0:
+                        raise EraseError("target capacity changed before write access")
+                    if expected_media_identity is not None:
+                        revalidate_erase_target(
+                            expected, store, inventory_provider=inventory_provider,
+                            expected_media_identity=expected_media_identity, media_probe=media_probe,
+                        )
+                    sector = target.sector_size
+                    if sector <= 0 or target.size % sector:
+                        raise EraseError("target capacity is not sector-aligned")
+                    try:
+                        adapter_limit = target.adapter_max_transfer_bytes
+                    except (AttributeError, OSError) as exc:
+                        if is_cfast_reader(current):
+                            raise EraseError("CFast adapter transfer limit cannot be verified") from exc
+                        adapter_limit = CHUNK_BYTES
+                    if not isinstance(adapter_limit, int) or adapter_limit < sector:
+                        raise EraseError("storage adapter transfer limit is smaller than a sector")
+                    chunk_size = min(CHUNK_BYTES, adapter_limit) // sector * sector
+                    report["transfer_bytes"] = chunk_size
+                    zeros = bytes(chunk_size)
+                    target.seek(0)
+                    while report["bytes_written"] < target.size:
+                        if should_cancel():
+                            break
+                        block = zeros[:min(chunk_size, target.size - report["bytes_written"])]
+                        write_attempted = True
+                        try:
+                            count = target.write(block)
+                        except OSError as exc:
+                            if (is_cfast_reader(current) and attempt == 0
+                                    and report["bytes_written"] == 0
+                                    and getattr(exc, "winerror", None) == 21):
+                                report.setdefault("write_retries", []).append({
+                                    "error": str(exc), "offset": 0, "occurred_utc": _utc_now(),
+                                })
+                                first_write_not_ready = True
+                                break
+                            raise
+                        if count != len(block):
+                            raise EraseError("short target write", target_may_be_changed=True)
+                        report["bytes_written"] += count
+                        on_progress("write", report["bytes_written"], target.size)
+                    if write_attempted and not first_write_not_ready:
+                        flush_provider(target)
+                if not first_write_not_ready:
+                    break
+                reports.save(current, report)
+                lease.close()
+                lease = None
+                retry_wait(1.0)
             if should_cancel():
                 report["status"] = (
                     "partial_or_unverified" if write_attempted else "cancelled_before_change"
