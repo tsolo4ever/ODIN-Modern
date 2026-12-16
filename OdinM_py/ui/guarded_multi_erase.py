@@ -15,7 +15,8 @@ from ttkbootstrap.constants import DISABLED, END, EW, NORMAL, NSEW, W
 from clone_worker import CloneStatus
 from erase_report import EraseReportStore
 from erase_worker import (
-    EraseError, EraseLevel, EraseMediaIdentity, EraseWorker, attest_destroy,
+    EMBEDDED_CDI_HEADER_REFERENCE, EraseError, EraseLevel, EraseMediaIdentity,
+    EraseWorker, attest_destroy,
     identify_cfast_media, is_cfast_reader, prepare_failed_clear_destroy,
     prepare_unattached_destroy, record_associated_smart_card_outcome,
     record_clear_health_review, verified_clear_report,
@@ -976,6 +977,7 @@ class GuardedMultiEraseFrame(ttk.Frame):
                 editor = ttk.Entry(window, textvariable=fields[key])
             editor.grid(row=row, column=1, sticky=EW, padx=10, pady=5)
         matched = ttk.BooleanVar(value=False)
+        parsed_header_lines: tuple[str, ...] | None = None
         ttk.Checkbutton(
             window, text="I matched the CrystalDiskInfo drive to this Clear target",
             variable=matched,
@@ -985,9 +987,12 @@ class GuardedMultiEraseFrame(ttk.Frame):
             identity = card if isinstance(card, dict) else target
 
             def apply_parsed(result) -> None:
+                nonlocal parsed_header_lines
                 fields["identity"].set(result.observed_identity)
                 fields["status"].set(result.health_status)
                 fields["raw05"].set(result.smart_05_raw_hex)
+                fields["evidence"].set(EMBEDDED_CDI_HEADER_REFERENCE)
+                parsed_header_lines = result.target_header_lines
                 matched.set(False)
 
             CrystalDiskInfoPasteDialog(
@@ -1006,6 +1011,7 @@ class GuardedMultiEraseFrame(ttk.Frame):
                     reallocated_raw=fields["raw05"].get(),
                     evidence_reference=fields["evidence"].get(),
                     identity_match_attested=matched.get(), notes=fields["notes"].get(),
+                    header_lines=parsed_header_lines,
                 )
             except Exception as exc:
                 messagebox.showerror("Health Review Failed", str(exc), parent=window)

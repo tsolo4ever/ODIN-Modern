@@ -246,6 +246,7 @@ def test_saved_clear_reenables_destroy_after_target_refresh(root, tmp_path, monk
             "05 100 100 __1 000000000099 Reallocated Sectors Count\n"
             + "-" * 60 + "\n(02) Synthetic USB\n" + "-" * 60 + "\n"
             "Model : Synthetic USB\nSerial Number : SERIAL-2\nHealth Status : Good\n"
+            "Drive Letter : \n\n-- S.M.A.R.T. --------------------------------\n"
             "05 100 100 __1 000000000000 Reallocated Sectors Count\n"
         )
         paste_window.text_box.insert("1.0", synthetic_report)
@@ -256,8 +257,19 @@ def test_saved_clear_reenables_destroy_after_target_refresh(root, tmp_path, monk
         )
         assert panel._health_window.grid_slaves(row=2, column=1)[0].get() == "Good"
         assert panel._health_window.grid_slaves(row=3, column=1)[0].get() == "000000000000"
+        assert panel._health_window.grid_slaves(row=4, column=1)[0].get() == (
+            erase_ui.EMBEDDED_CDI_HEADER_REFERENCE
+        )
         assert not panel._health_window.grid_slaves(row=6, column=0)[0].instate(["selected"])
         assert "health_reviews" not in panel._reports.load(path)
+        panel._health_window.grid_slaves(row=6, column=0)[0].invoke()
+        monkeypatch.setattr(erase_ui.messagebox, "showinfo", lambda *_a, **_k: None)
+        panel._health_window.grid_slaves(row=7, column=1)[0].invoke()
+        review = panel._reports.load(path)["health_reviews"][-1]
+        assert review["evidence_reference"] == erase_ui.EMBEDDED_CDI_HEADER_REFERENCE
+        assert "Serial Number : SERIAL-2" in review["Header"]
+        assert all("SYSTEM-1" not in line for line in review["Header"])
+        assert all(not line.startswith("05 ") for line in review["Header"])
     finally:
         panel.destroy()
 

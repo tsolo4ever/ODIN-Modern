@@ -30,6 +30,7 @@ from scripts import pyimager
 
 CHUNK_BYTES = 8 << 20
 SMARTCTL_EXE = Path(r"C:\Program Files\smartmontools\bin\smartctl.exe")
+EMBEDDED_CDI_HEADER_REFERENCE = "Embedded CrystalDiskInfo Header in Clear report JSON"
 
 
 class EraseLevel(StrEnum):
@@ -476,6 +477,7 @@ def record_clear_health_review(
     reports: EraseReportStore, clear_report_path: Path, *, operator: str,
     observed_identity: str, health_status: str, reallocated_raw: str,
     evidence_reference: str, identity_match_attested: bool, notes: str = "",
+    header_lines: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     if not all(value.strip() for value in (operator, observed_identity, evidence_reference)):
         raise EraseError("operator, observed drive identity, and CrystalDiskInfo reference are required")
@@ -483,6 +485,14 @@ def record_clear_health_review(
         raise EraseError("CrystalDiskInfo health must be Good, Caution, Bad, or Unknown")
     if not identity_match_attested:
         raise EraseError("operator must match the CrystalDiskInfo drive to this Clear report")
+    if evidence_reference.strip() == EMBEDDED_CDI_HEADER_REFERENCE and not header_lines:
+        raise EraseError("embedded CrystalDiskInfo Header is missing")
+    if header_lines is not None and (
+        not isinstance(header_lines, tuple) or not 3 <= len(header_lines) <= 100
+        or any(not isinstance(line, str) for line in header_lines)
+        or sum(len(line) for line in header_lines) > 20_000
+    ):
+        raise EraseError("CrystalDiskInfo Header is invalid or too large")
     raw = reallocated_raw.strip().removeprefix("0x")
     if raw and (len(raw) > 16 or any(character not in "0123456789abcdefABCDEF" for character in raw)):
         raise EraseError("SMART 05 raw value must be hexadecimal")
@@ -508,6 +518,20 @@ def record_clear_health_review(
         serial = card.get("serial")
         if not isinstance(serial, str) or serial.casefold() not in observed_identity.casefold():
             raise EraseError("CrystalDiskInfo identity does not include the recorded CFast serial")
+    if header_lines is not None:
+        expected_model = card.get("model") if isinstance(card, dict) else disk.model
+        expected_serial = card.get("serial") if isinstance(card, dict) else disk.serial
+        header_fields = {
+            label.strip(): value.strip()
+            for line in header_lines if ":" in line
+            for label, value in [line.split(":", 1)]
+        }
+        if (header_fields.get("Model", "").casefold() != str(expected_model).casefold()
+                or header_fields.get("Serial Number", "").casefold()
+                != str(expected_serial).casefold()
+                or header_fields.get("Health Status", "").split(" ", 1)[0].casefold()
+                != health_status.casefold()):
+            raise EraseError("CrystalDiskInfo Header differs from the Clear target or health result")
     if health_status in {"Caution", "Bad"} or (raw and int(raw, 16) > 0):
         recommendation = "destroy_recommended_for_health_review"
     elif health_status == "Good" and raw:
@@ -515,7 +539,8 @@ def record_clear_health_review(
     else:
         recommendation = "health_inconclusive"
     review = {
-        "source": "operator-entered CrystalDiskInfo result",
+        "source": ("operator-pasted CrystalDiskInfo report" if header_lines is not None
+                   else "operator-entered CrystalDiskInfo result"),
         "reviewed_utc": _utc_now(), "operator": operator.strip(),
         "observed_identity": observed_identity.strip(),
         "identity_match_attested": True,
@@ -525,6 +550,8 @@ def record_clear_health_review(
         "recommendation": recommendation,
         "sanitization_level_unchanged": True,
     }
+    if header_lines is not None:
+        review["Header"] = list(header_lines)
     report.setdefault("health_reviews", []).append(review)
     reports.save(disk, report)
     return review

@@ -29,6 +29,7 @@ class CrystalDiskInfoHealth:
     firmware: str
     health_status: str
     smart_05_raw_hex: str
+    target_header_lines: tuple[str, ...]
 
     @property
     def observed_identity(self) -> str:
@@ -61,13 +62,13 @@ def parse_crystaldiskinfo_report(
         end = headers[index + 1].start() if index + 1 < len(headers) else len(text)
         section = text[header.end():end]
         if _field(section, "Serial Number").casefold() == expected_serial.strip().casefold():
-            matching_sections.append(section)
+            matching_sections.append((section, text[header.start():end]))
     if len(matching_sections) != 1:
         raise CrystalDiskInfoParseError(
             "expected card serial is missing or appears in multiple drive sections"
         )
 
-    section = matching_sections[0]
+    section, header_block = matching_sections[0]
     model = _field(section, "Model")
     serial = _field(section, "Serial Number")
     firmware = _field(section, "Firmware")
@@ -87,8 +88,15 @@ def parse_crystaldiskinfo_report(
     ]
     if len(raw_values) > 1:
         raise CrystalDiskInfoParseError("target has ambiguous SMART 05 values")
+    subsection = re.search(r"(?m)^-- [^\r\n]+", header_block)
+    if subsection is not None:
+        header_block = header_block[:subsection.start()]
+    header_lines = tuple(line.rstrip("\r") for line in header_block.splitlines())
+    while header_lines and not header_lines[-1].strip():
+        header_lines = header_lines[:-1]
     return CrystalDiskInfoHealth(
         model=model, serial=serial, firmware=firmware,
         health_status=health_status,
         smart_05_raw_hex=raw_values[0] if raw_values else "",
+        target_header_lines=header_lines,
     )

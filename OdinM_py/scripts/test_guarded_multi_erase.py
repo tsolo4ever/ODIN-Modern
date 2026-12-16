@@ -512,6 +512,24 @@ def test_crystaldiskinfo_review_is_advisory_and_does_not_change_clear():
                 reallocated_raw="000000000000", evidence_reference="screenshot-1",
                 identity_match_attested=False,
             )
+        with pytest.raises(EraseError, match="Header is missing"):
+            record_clear_health_review(
+                reports, cleared.report_path, operator="Operator One",
+                observed_identity="Synthetic Disk SERIAL-3", health_status="Good",
+                reallocated_raw="000000000000",
+                evidence_reference=erase_module.EMBEDDED_CDI_HEADER_REFERENCE,
+                identity_match_attested=True,
+            )
+        with pytest.raises(EraseError, match="Header differs"):
+            record_clear_health_review(
+                reports, cleared.report_path, operator="Operator One",
+                observed_identity="Synthetic Disk SERIAL-3", health_status="Good",
+                reallocated_raw="000000000000",
+                evidence_reference=erase_module.EMBEDDED_CDI_HEADER_REFERENCE,
+                identity_match_attested=True,
+                header_lines=("(03) Other Disk", "Model : Other Disk",
+                              "Serial Number : OTHER", "Health Status : Good"),
+            )
         good = record_clear_health_review(
             reports, cleared.report_path, operator="Operator One",
             observed_identity="Synthetic Disk SERIAL-3", health_status="Good",

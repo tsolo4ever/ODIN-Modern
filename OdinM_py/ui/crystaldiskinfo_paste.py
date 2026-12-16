@@ -34,8 +34,9 @@ class CrystalDiskInfoPasteDialog(tk.Toplevel):
             self,
             text=f"Paste CrystalDiskInfo Edit > Copy text below. Odin will use only "
                  f"the section matching {model}, serial {serial}. "
-                 "Parsing fills the review fields but does not save the report or "
-                 "attest the match. Save the source separately and enter its reference.",
+                 "Parsing fills the review fields. The matched drive Header will be "
+                 "embedded in the Clear report when you record the review. "
+                 "You must still attest the drive match.",
             wraplength=750,
         ).grid(row=0, column=0, sticky=EW, padx=10, pady=10)
         colors = ttk.Style().colors

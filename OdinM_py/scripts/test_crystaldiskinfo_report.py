@@ -21,7 +21,8 @@ def section(number: int, model: str, serial: str, firmware: str,
     return (
         f"{'-' * 60}\n({number:02d}) {model}\n{'-' * 60}\n"
         f"Model : {model}\nFirmware : {firmware}\nSerial Number : {serial}\n"
-        f"Health Status : {health}\n{smart05}\n"
+        f"Health Status : {health}\nDrive Letter : \n\n"
+        f"-- S.M.A.R.T. {'-' * 40}\n{smart05}\n"
     )
 
 
@@ -50,6 +51,13 @@ def test_selects_only_serial_matched_section():
     assert result.observed_identity == "CFast 3ME4 serial CARD-ONE firmware L19325G"
     assert result.health_status == "Good"
     assert result.smart_05_raw_hex == "000000000000"
+    assert result.target_header_lines[0] == "-" * 60
+    assert "Serial Number : CARD-ONE" in result.target_header_lines
+    assert "Health Status : Good (100%)" in result.target_header_lines
+    assert all("SYSTEM-1" not in line and "SYSTEM-2" not in line
+               for line in result.target_header_lines)
+    assert all("S.M.A.R.T." not in line and not line.startswith("05 ")
+               for line in result.target_header_lines)
 
 
 @pytest.mark.parametrize("change", [
