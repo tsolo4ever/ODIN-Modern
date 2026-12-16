@@ -296,6 +296,12 @@ def test_matching_smart_card_outcome_is_saved_on_clear_record(root, tmp_path, mo
         panel._operator_var.set("Synthetic operator")
         monkeypatch.setattr(erase_ui.messagebox, "askyesno", lambda *_a, **_k: True)
         panel._open_records(path)
+        columns = ("target", "level", "clear", "status", "created")
+        assert all(not panel._records_tree.column(key, "stretch") for key in columns)
+        assert all(str(panel._records_tree.column(key, "anchor")) == "w" for key in columns)
+        assert all(str(panel._records_tree.heading(key, "anchor")) == "w" for key in columns)
+        assert panel._records_tree.column("created", "width") > panel._records_tree.column("level", "width")
+        assert sum(panel._records_tree.column(key, "width") for key in columns) < 940
         colors = ttk.Style().colors
         assert panel._records_window.cget("background") == colors.bg
         assert panel._procedure_text.cget("background") == getattr(colors, "inputbg", colors.bg)

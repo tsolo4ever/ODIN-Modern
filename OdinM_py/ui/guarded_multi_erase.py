@@ -7,6 +7,7 @@ import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, simpledialog
+from tkinter import font as tkfont
 from tkinter.scrolledtext import ScrolledText
 
 import ttkbootstrap as ttk
@@ -637,13 +638,14 @@ class GuardedMultiEraseFrame(ttk.Frame):
             window, columns=("target", "level", "clear", "status", "created"),
             show="headings", height=3,
         )
-        for key, label, width in (
-            ("target", "Media", 240), ("level", "Level", 80),
-            ("clear", "Clear", 150), ("status", "Outcome", 220),
-            ("created", "Started UTC", 180),
-        ):
-            self._records_tree.heading(key, text=label)
-            self._records_tree.column(key, width=width, stretch=True)
+        self._record_columns = (
+            ("target", "Media"), ("level", "Level"),
+            ("clear", "Clear"), ("status", "Outcome"),
+            ("created", "Started UTC"),
+        )
+        for key, label in self._record_columns:
+            self._records_tree.heading(key, text=label, anchor=W)
+            self._records_tree.column(key, width=80, minwidth=60, stretch=False, anchor=W)
         self._records_tree.grid(row=1, column=0, sticky=NSEW, padx=10)
         self._record_rows: dict[str, tuple[Path, dict]] = {}
         self._record_detail = ttk.StringVar(value="Select a record to inspect its Clear link and status.")
@@ -781,10 +783,19 @@ class GuardedMultiEraseFrame(ttk.Frame):
                 report.get("status", "unknown"),
                 report.get("started_utc", ""),
             ))
+        self._fit_record_columns()
         if selected_path is not None and str(selected_path) in self._record_rows:
             tree.selection_set(str(selected_path))
             tree.see(str(selected_path))
             self._show_record_detail()
+
+    def _fit_record_columns(self) -> None:
+        tree = self._records_tree
+        font = tkfont.Font(root=tree, font=ttk.Style().lookup("Treeview", "font") or "TkDefaultFont")
+        rows = [tree.item(item, "values") for item in tree.get_children()]
+        for index, (key, label) in enumerate(self._record_columns):
+            values = [label, *(str(row[index]) for row in rows)]
+            tree.column(key, width=max(60, max(font.measure(value) for value in values) + 24))
 
     def _show_record_detail(self, _event=None) -> None:
         selected = self._records_tree.selection()
