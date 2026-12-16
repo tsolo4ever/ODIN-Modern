@@ -74,45 +74,46 @@ class SlotWidget(ttk.Frame):
         self._info_var = ttk.StringVar(value="—")
         ttk.Label(
             self, textvariable=self._info_var, anchor=W,
-            wraplength=520 if self._compact_layout else 0,
+            wraplength=200 if self._compact_layout else 0,
         ).grid(
-            row=0, column=2, columnspan=6 if self._compact_layout else 1,
+            row=0, column=2,
             padx=(0, 8), pady=4, sticky=EW
         )
-
-        action_row = 1 if self._compact_layout else 0
-        action_offset = -1 if self._compact_layout else 0
 
         # Progress bar
         self._progress_var = ttk.IntVar(value=0)
         self._pbar = ttk.Progressbar(
-            self, variable=self._progress_var, maximum=100, length=160, bootstyle="info-striped"
+            self, variable=self._progress_var, maximum=100,
+            length=120 if self._compact_layout else 160, bootstyle="info-striped"
         )
-        self._pbar.grid(row=action_row, column=3 + action_offset, padx=(0, 8), pady=4)
+        self._pbar.grid(row=0, column=3, padx=(0, 8), pady=4)
 
         # Percentage label
         self._pct_var = ttk.StringVar(value="")
         ttk.Label(self, textvariable=self._pct_var, width=5, anchor=E).grid(
-            row=action_row, column=4 + action_offset, padx=(0, 4), pady=4
+            row=0, column=4, padx=(0, 4), pady=4
         )
 
         # Transfer speed label
         self._speed_var = ttk.StringVar(value="")
-        ttk.Label(
-            self, textvariable=self._speed_var, width=9, bootstyle="secondary", anchor=W
-        ).grid(row=action_row, column=5 + action_offset, padx=(0, 8), pady=4)
+        if not self._compact_layout:
+            ttk.Label(
+                self, textvariable=self._speed_var, width=9, bootstyle="secondary", anchor=W
+            ).grid(row=0, column=5, padx=(0, 8), pady=4)
 
         # ETA label
         self._eta_var = ttk.StringVar(value="")
-        ttk.Label(self, textvariable=self._eta_var, width=8, bootstyle="secondary", anchor=W).grid(
-            row=action_row, column=6 + action_offset, padx=(0, 8), pady=4
-        )
+        if not self._compact_layout:
+            ttk.Label(self, textvariable=self._eta_var, width=8, bootstyle="secondary", anchor=W).grid(
+                row=0, column=6, padx=(0, 8), pady=4
+            )
 
         # Start / Stop button
         self._btn = ttk.Button(
             self, text="Start", width=7, bootstyle="outline", command=self._on_btn_click
         )
-        self._btn.grid(row=action_row, column=7 + action_offset, padx=(0, 6), pady=4)
+        self._btn.grid(row=0, column=6 if self._compact_layout else 7,
+                       padx=(0, 6), pady=4)
 
         self._verify_btn = ttk.Button(
             self,
@@ -121,7 +122,7 @@ class SlotWidget(ttk.Frame):
             bootstyle="info-outline",
             command=self._on_verify_btn_click,
         )
-        self._verify_btn.grid(row=action_row, column=8 + action_offset, pady=4)
+        self._verify_btn.grid(row=0, column=7 if self._compact_layout else 8, pady=4)
 
     # ── public API ────────────────────────────────────────────────────────────
 

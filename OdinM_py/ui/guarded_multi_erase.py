@@ -155,7 +155,7 @@ class GuardedMultiEraseFrame(ttk.Frame):
         slots_frame.rowconfigure(0, weight=1)
         colors = ttk.Style().colors
         self._slots_canvas = tk.Canvas(
-            slots_frame, height=220, highlightthickness=0,
+            slots_frame, height=230, highlightthickness=0,
             background=getattr(colors, "inputbg", colors.bg),
         )
         self._slots_canvas.grid(row=0, column=0, sticky=NSEW)
@@ -180,6 +180,12 @@ class GuardedMultiEraseFrame(ttk.Frame):
         ttk.Label(log_frame, textvariable=self._status_var).grid(
             row=0, column=0, sticky=W, padx=6, pady=4,
         )
+        self._log_visible = True
+        self._log_toggle = ttk.Button(
+            log_frame, text="Hide Log", bootstyle="secondary-outline",
+            command=self._toggle_log,
+        )
+        self._log_toggle.grid(row=0, column=1, sticky="e", padx=6, pady=4)
         self._log_box = ScrolledText(log_frame, height=8, state=tk.DISABLED, wrap=tk.WORD)
         self._log_box.configure(
             background=getattr(colors, "inputbg", colors.bg),
@@ -188,8 +194,16 @@ class GuardedMultiEraseFrame(ttk.Frame):
             selectbackground=getattr(colors, "selectbg", colors.primary),
             selectforeground=getattr(colors, "selectfg", colors.fg),
         )
-        self._log_box.grid(row=1, column=0, sticky=NSEW, padx=4, pady=(0, 4))
+        self._log_box.grid(row=1, column=0, columnspan=2, sticky=NSEW, padx=4, pady=(0, 4))
         self._on_level_change()
+
+    def _toggle_log(self) -> None:
+        self._log_visible = not self._log_visible
+        if self._log_visible:
+            self._log_box.grid()
+        else:
+            self._log_box.grid_remove()
+        self._log_toggle.configure(text="Hide Log" if self._log_visible else "Show Log")
 
     def _log(self, text: str) -> None:
         self._log_box.configure(state=NORMAL)
@@ -358,7 +372,7 @@ class GuardedMultiEraseFrame(ttk.Frame):
             ttk.Button(
                 row, text="Copy ID", width=8, bootstyle="secondary-outline",
                 command=lambda slot=idx: self._copy_authorization(slot),
-            ).grid(row=1, column=0, columnspan=2, sticky=W, padx=(0, 8), pady=(0, 4))
+            ).grid(row=0, column=5, sticky=W, padx=(0, 8), pady=4)
             self._slots.append(row)
         self._on_level_change()
         self._set_status(f"{len(self._disks)} guarded target(s). Each requires operator authorization.")

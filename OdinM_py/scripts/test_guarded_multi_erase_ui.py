@@ -129,15 +129,18 @@ def test_cfast_card_identity_is_shown_and_typed_before_queue(root, tmp_path, mon
         assert panel._media_by_slot == [media]
         assert "CARD-ONE" in panel._slots[0]._info_var.get()
         assert "E:\\" not in panel._slots[0]._info_var.get()
-        assert panel._slots[0]._pbar.grid_info()["row"] == 1
-        assert panel._slots[0]._btn.grid_info()["row"] == 1
-        assert panel._slots[0]._verify_btn.grid_info()["row"] == 1
+        assert panel._slots[0]._pbar.grid_info()["row"] == 0
+        assert panel._slots[0]._btn.grid_info()["row"] == 0
+        assert panel._slots[0]._verify_btn.grid_info()["row"] == 0
+        assert panel._slots[0].grid_slaves(row=0, column=2)[0].cget("wraplength") == 200
         copy_button = next(
             child for child in panel._slots[0].winfo_children()
             if isinstance(child, ttk.Button) and child.cget("text") == "Copy ID"
         )
-        assert copy_button.grid_info()["row"] == 1
-        assert copy_button.grid_info()["column"] == 0
+        assert copy_button.grid_info()["row"] == 0
+        assert copy_button.grid_info()["column"] == 5
+        root.update_idletasks()
+        assert panel._slots[0].winfo_reqwidth() <= 740
         copy_button.invoke()
         assert root.clipboard_get() == "2 CARD-ONE"
         assert not panel._queue and not panel._workers
@@ -186,8 +189,17 @@ def test_erase_canvas_and_log_follow_dark_theme(root, tmp_path):
         colors = ttk.Style().colors
         expected = getattr(colors, "inputbg", colors.bg)
         assert panel._slots_canvas.cget("background") == expected
+        assert int(panel._slots_canvas.cget("height")) == 230
         assert panel._log_box.cget("background") == expected
         assert panel._log_box.cget("foreground") == getattr(colors, "inputfg", colors.fg)
+        panel._log_toggle.invoke()
+        assert panel._log_toggle.cget("text") == "Show Log"
+        assert panel._log_box.frame.winfo_manager() == ""
+        panel._log("Entry recorded while hidden")
+        panel._log_toggle.invoke()
+        assert panel._log_toggle.cget("text") == "Hide Log"
+        assert panel._log_box.frame.winfo_manager() == "grid"
+        assert "Entry recorded while hidden" in panel._log_box.get("1.0", "end")
     finally:
         panel.destroy()
 
