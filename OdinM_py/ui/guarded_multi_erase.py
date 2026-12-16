@@ -909,6 +909,13 @@ class GuardedMultiEraseFrame(ttk.Frame):
             )
             return
         fields = {key: value.get() for key, value in self._destroy_fields.items()}
+        operator = self._operator_var.get().strip() or fields["performed_by"].strip()
+        if not operator:
+            messagebox.showerror(
+                "MGC# Required", "Enter your MGC# in the main Erase panel or Performed by.",
+                parent=self._records_window,
+            )
+            return
         if fields["associated_smart_card_status"] == "Destroyed" and not messagebox.askyesno(
             "Attest Smart Card Destruction",
             "Confirm the separately identified smart card has been destroyed. "
@@ -918,7 +925,7 @@ class GuardedMultiEraseFrame(ttk.Frame):
             return
         try:
             outcome = record_associated_smart_card_outcome(
-                self._reports, path, operator=self._operator_var.get(),
+                self._reports, path, operator=operator,
                 printed_identity=fields["associated_smart_card_identity"],
                 status=fields["associated_smart_card_status"],
                 evidence_reference=fields["associated_smart_card_evidence"],
@@ -1100,7 +1107,8 @@ class GuardedMultiEraseFrame(ttk.Frame):
             )
             fields = {key: value.get() for key, value in self._destroy_fields.items()}
             result = attest_destroy(
-                disk, self._reports, path, operator=self._operator_var.get(),
+                disk, self._reports, path,
+                operator=self._operator_var.get().strip() or fields["performed_by"].strip(),
                 evidence=fields["evidence"], method=fields["method"],
                 performed_by=fields["performed_by"], location=fields["location"],
                 performed_at=fields["performed_at"],

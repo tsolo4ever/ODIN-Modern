@@ -293,7 +293,7 @@ def test_matching_smart_card_outcome_is_saved_on_clear_record(root, tmp_path, mo
             },
         }
         path = panel._reports.save(target, clear)
-        panel._operator_var.set("Synthetic operator")
+        panel._operator_var.set("")
         monkeypatch.setattr(erase_ui.messagebox, "askyesno", lambda *_a, **_k: True)
         panel._open_records(path)
         columns = ("target", "level", "clear", "status", "created")
@@ -307,12 +307,14 @@ def test_matching_smart_card_outcome_is_saved_on_clear_record(root, tmp_path, mo
         assert panel._procedure_text.cget("background") == getattr(colors, "inputbg", colors.bg)
         assert "1.02-68645" in panel._record_detail.get()
         assert panel._destroy_fields["associated_smart_card_identity"].get() == "1.02-68645"
+        panel._destroy_fields["performed_by"].set("156798")
         panel._destroy_fields["associated_smart_card_status"].set("Destroyed")
         panel._destroy_fields["associated_smart_card_evidence"].set("chip-photo")
         panel._record_smart_card_outcome()
         saved = panel._reports.load(path)
         assert saved["status"] == "completed_clear"
         assert saved["associated_smart_card"]["destruction_status"] == "Destroyed"
+        assert saved["associated_smart_card"]["recorded_by"] == "156798"
         assert saved["associated_smart_card"]["destruction_evidence_reference"] == "chip-photo"
     finally:
         panel.destroy()
@@ -332,6 +334,7 @@ def test_unattached_destruction_record_survives_without_disk(root, tmp_path, mon
         path, pending = next(iter(panel._record_rows.values()))
         assert pending["clear_before_destroy"]["status"] == "not_performed"
         panel._clear_slots()
+        panel._operator_var.set("")
         panel._destroy_fields["method"].set("Fragmented into pieces")
         panel._destroy_fields["performed_by"].set("Synthetic operator")
         panel._destroy_fields["performed_at"].set("2026-12-15T04:00:00-06:00")
@@ -340,7 +343,9 @@ def test_unattached_destruction_record_survives_without_disk(root, tmp_path, mon
         panel._destroy_fields["media_identity"].set("Test loose flash chip asset-42")
         panel._procedure_text.insert("1.0", "Operator-entered procedure for test media")
         panel._attest_selected_record()
-        assert json.loads(path.read_text(encoding="utf-8"))["status"] == "operator_attested_destroyed"
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        assert saved["status"] == "operator_attested_destroyed"
+        assert saved["attested_by"] == "Synthetic operator"
     finally:
         panel.destroy()
 
