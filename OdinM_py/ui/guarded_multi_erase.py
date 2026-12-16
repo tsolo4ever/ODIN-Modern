@@ -607,6 +607,8 @@ class GuardedMultiEraseFrame(ttk.Frame):
         window = tk.Toplevel(self)
         window.title("Destruction Records")
         window.geometry("940x830")
+        colors = ttk.Style().colors
+        window.configure(background=colors.bg)
         window.columnconfigure(0, weight=1)
         window.rowconfigure(1, weight=1)
         self._records_window = window
@@ -679,6 +681,13 @@ class GuardedMultiEraseFrame(ttk.Frame):
             row=10, column=0, sticky=W, padx=6, pady=3,
         )
         self._procedure_text = tk.Text(attestation, height=2, wrap=tk.WORD)
+        self._procedure_text.configure(
+            background=getattr(colors, "inputbg", colors.bg),
+            foreground=getattr(colors, "inputfg", colors.fg),
+            insertbackground=getattr(colors, "inputfg", colors.fg),
+            selectbackground=getattr(colors, "selectbg", colors.primary),
+            selectforeground=getattr(colors, "selectfg", colors.fg),
+        )
         self._procedure_text.grid(row=10, column=1, sticky=EW, padx=6, pady=3)
         ttk.Label(
             attestation, text="No manufacturer-specific procedure is verified for this model; "
@@ -905,6 +914,7 @@ class GuardedMultiEraseFrame(ttk.Frame):
         window = tk.Toplevel(self)
         window.title("Clear and CrystalDiskInfo Health Review")
         window.geometry("700x470")
+        window.configure(background=ttk.Style().colors.bg)
         window.columnconfigure(1, weight=1)
         self._health_window = window
         target = report.get("target", {})
@@ -915,9 +925,12 @@ class GuardedMultiEraseFrame(ttk.Frame):
             f"Card {card.get('model')} serial {card.get('serial')} firmware {card.get('firmware')}"
             if isinstance(card, dict) else "No separate card identity"
         )
+        clear_status = report.get("status", "unknown")
+        if clear_status == "completed_clear":
+            clear_status = "completed; full read-back passed"
         ttk.Label(
             window,
-            text=f"Clear: {report.get('status')} | Disk {target.get('disk_number')} "
+            text=f"Clear: {clear_status} | Disk {target.get('disk_number')} "
                  f"{target.get('model')} | {target.get('serial')}\n"
                  f"{card_label}\n"
                  f"Report: {path}\n"

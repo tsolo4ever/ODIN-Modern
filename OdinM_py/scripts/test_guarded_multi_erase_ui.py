@@ -188,6 +188,9 @@ def test_saved_clear_reenables_destroy_after_target_refresh(root, tmp_path, monk
         assert panel._authorize(0)[4] == path
         panel._open_health_review(path)
         assert panel._health_window.winfo_exists()
+        assert panel._health_window.cget("background") == ttk.Style().colors.bg
+        heading = panel._health_window.grid_slaves(row=0, column=0)[0]
+        assert "completed; full read-back passed" in heading.cget("text")
     finally:
         panel.destroy()
 
@@ -214,6 +217,9 @@ def test_matching_smart_card_outcome_is_saved_on_clear_record(root, tmp_path, mo
         panel._operator_var.set("Synthetic operator")
         monkeypatch.setattr(erase_ui.messagebox, "askyesno", lambda *_a, **_k: True)
         panel._open_records(path)
+        colors = ttk.Style().colors
+        assert panel._records_window.cget("background") == colors.bg
+        assert panel._procedure_text.cget("background") == getattr(colors, "inputbg", colors.bg)
         assert "1.02-68645" in panel._record_detail.get()
         assert panel._destroy_fields["associated_smart_card_identity"].get() == "1.02-68645"
         panel._destroy_fields["associated_smart_card_status"].set("Destroyed")
