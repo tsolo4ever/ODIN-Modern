@@ -348,14 +348,14 @@ class GuardedMultiEraseFrame(ttk.Frame):
                 self._slots_frame, slot_index=idx,
                 on_start=self._start_slot, on_stop=self._stop_slot,
                 on_confirm=lambda _idx: None, on_verify=self._verify_action,
-                operation_label="Erasing", verify_label="Result",
+                operation_label="Erasing", verify_label="Result", compact_layout=True,
             )
             row.grid(row=idx, column=0, sticky=EW, padx=4, pady=2)
             row.set_drive(self._slot_description(idx))
             ttk.Button(
                 row, text="Copy ID", width=8, bootstyle="secondary-outline",
                 command=lambda slot=idx: self._copy_authorization(slot),
-            ).grid(row=1, column=2, sticky=W, padx=(0, 8), pady=(0, 4))
+            ).grid(row=1, column=0, columnspan=2, sticky=W, padx=(0, 8), pady=(0, 4))
             self._slots.append(row)
         self._on_level_change()
         self._set_status(f"{len(self._disks)} guarded target(s). Each requires operator authorization.")
