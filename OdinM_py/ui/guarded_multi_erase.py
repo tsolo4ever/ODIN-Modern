@@ -126,10 +126,12 @@ class GuardedMultiEraseFrame(ttk.Frame):
         self._level_combo.grid(row=0, column=1, sticky=W, pady=6)
         self._level_combo.bind("<<ComboboxSelected>>", self._on_level_change)
         self._operator_var = ttk.StringVar()
-        ttk.Label(controls, text="Operator:").grid(row=0, column=2, padx=(8, 4))
-        ttk.Entry(controls, textvariable=self._operator_var, width=18).grid(
+        ttk.Label(controls, text="MGC#:").grid(row=0, column=2, padx=(8, 4))
+        mgc_entry = ttk.Entry(controls, textvariable=self._operator_var, width=18)
+        mgc_entry.grid(
             row=0, column=3, padx=(0, 8), pady=6,
         )
+        ttk.ToolTip(mgc_entry, text="Enter your MGC number (for example, 156798).")
         ttk.Button(controls, text="Start All", bootstyle="danger",
                    command=self._start_all).grid(row=0, column=4, padx=4)
         ttk.Button(controls, text="Stop All", bootstyle="danger-outline",
@@ -418,7 +420,7 @@ class GuardedMultiEraseFrame(ttk.Frame):
             return None
         operator = self._operator_var.get().strip()
         if not operator:
-            self._log("[Guarded] Enter the operator name before authorization.")
+            self._log("[Guarded] Enter your MGC# before authorization.")
             return None
         disk = self._disks[idx]
         media = self._media_by_slot[idx]
@@ -1021,7 +1023,7 @@ class GuardedMultiEraseFrame(ttk.Frame):
 
     def _prepare_unattached(self) -> None:
         if not self._operator_var.get().strip():
-            messagebox.showerror("Operator Required", "Enter the operator in the main Erase panel.",
+            messagebox.showerror("MGC# Required", "Enter your MGC# in the main Erase panel.",
                                  parent=self._records_window)
             return
         fields = {key: value.get().strip() for key, value in self._unattached_fields.items()}
