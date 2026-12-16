@@ -62,6 +62,7 @@ a = Analysis(
         # ui sub-package — listed explicitly in case static analysis misses them
         'ui',
         'ui.main_window',
+        'ui.guarded_multi_erase',
         'ui.slot_widget',
         'ui.configure_hash_dialog',
         'ui.hash_dialog',
@@ -71,6 +72,8 @@ a = Analysis(
         'pyimager',
         'pyimager_worker',
         'ext4_compact_capture',
+        'erase_report',
+        'erase_worker',
     ],
     hookspath=[],
     hooksconfig={},

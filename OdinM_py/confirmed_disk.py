@@ -95,6 +95,7 @@ def isolate_disk(
     drive,
     image_path,
     *,
+    allow_fixed=False,
     target_provider=None,
     paths=None,
     volume_factory=pyimager.Win32Disk,
@@ -116,12 +117,12 @@ def isolate_disk(
             image_path,
             store,
             expected_size=drive.size_bytes,
-            expected_serial=drive.hw_serial,
+            expected_serial=getattr(drive, "hw_serial", None) or getattr(drive, "serial", ""),
             expected_model=drive.model,
         )
 
     disk = target()
-    if not disk.removable:
+    if not allow_fixed and not disk.removable:
         raise IsolationError("Confirm isolation requires a removable target")
     handles = []
     removed = []

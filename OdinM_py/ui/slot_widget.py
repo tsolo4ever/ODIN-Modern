@@ -35,6 +35,8 @@ class SlotWidget(ttk.Frame):
     """
 
     def __init__(self, parent, slot_index: int, on_start, on_stop, on_confirm, on_verify,
+                operation_label="Cloning", verify_label="Verify Disk",
+                compact_layout=False,
                 **kwargs):
         super().__init__(parent, **kwargs)
         self._idx = slot_index
@@ -42,6 +44,10 @@ class SlotWidget(ttk.Frame):
         self._on_stop = on_stop
         self._on_confirm = on_confirm
         self._on_verify = on_verify
+        self._operation_label = operation_label
+        self._verify_label = verify_label
+        self._start_label = "Start"
+        self._compact_layout = compact_layout
         self._awaiting_confirm = False
         self._build()
         self.reset()
@@ -66,14 +72,19 @@ class SlotWidget(ttk.Frame):
 
         # Drive info (letter + label + size)
         self._info_var = ttk.StringVar(value="—")
-        ttk.Label(self, textvariable=self._info_var, anchor=W).grid(
-            row=0, column=2, padx=(0, 8), pady=4, sticky=EW
+        ttk.Label(
+            self, textvariable=self._info_var, anchor=W,
+            wraplength=200 if self._compact_layout else 0,
+        ).grid(
+            row=0, column=2,
+            padx=(0, 8), pady=4, sticky=EW
         )
 
         # Progress bar
         self._progress_var = ttk.IntVar(value=0)
         self._pbar = ttk.Progressbar(
-            self, variable=self._progress_var, maximum=100, length=160, bootstyle="info-striped"
+            self, variable=self._progress_var, maximum=100,
+            length=120 if self._compact_layout else 160, bootstyle="info-striped"
         )
         self._pbar.grid(row=0, column=3, padx=(0, 8), pady=4)
 
@@ -85,30 +96,33 @@ class SlotWidget(ttk.Frame):
 
         # Transfer speed label
         self._speed_var = ttk.StringVar(value="")
-        ttk.Label(
-            self, textvariable=self._speed_var, width=9, bootstyle="secondary", anchor=W
-        ).grid(row=0, column=5, padx=(0, 8), pady=4)
+        if not self._compact_layout:
+            ttk.Label(
+                self, textvariable=self._speed_var, width=9, bootstyle="secondary", anchor=W
+            ).grid(row=0, column=5, padx=(0, 8), pady=4)
 
         # ETA label
         self._eta_var = ttk.StringVar(value="")
-        ttk.Label(self, textvariable=self._eta_var, width=8, bootstyle="secondary", anchor=W).grid(
-            row=0, column=6, padx=(0, 8), pady=4
-        )
+        if not self._compact_layout:
+            ttk.Label(self, textvariable=self._eta_var, width=8, bootstyle="secondary", anchor=W).grid(
+                row=0, column=6, padx=(0, 8), pady=4
+            )
 
         # Start / Stop button
         self._btn = ttk.Button(
             self, text="Start", width=7, bootstyle="outline", command=self._on_btn_click
         )
-        self._btn.grid(row=0, column=7, padx=(0, 6), pady=4)
+        self._btn.grid(row=0, column=6 if self._compact_layout else 7,
+                       padx=(0, 6), pady=4)
 
         self._verify_btn = ttk.Button(
             self,
-            text="Verify Disk",
+            text=self._verify_label,
             width=11,
             bootstyle="info-outline",
             command=self._on_verify_btn_click,
         )
-        self._verify_btn.grid(row=0, column=8, pady=4)
+        self._verify_btn.grid(row=0, column=7 if self._compact_layout else 8, pady=4)
 
     # ── public API ────────────────────────────────────────────────────────────
 
@@ -123,7 +137,7 @@ class SlotWidget(ttk.Frame):
         self._speed_var.set("")
         self._eta_var.set("")
         self._btn.configure(text="Start", state=DISABLED, bootstyle="outline")
-        self._verify_btn.configure(text="Verify Disk", state=DISABLED, bootstyle="outline")
+        self._verify_btn.configure(text=self._verify_label, state=DISABLED, bootstyle="outline")
 
     def set_drive(self, display: str):
         """Drive detected AND already confirmed/locked — show info, enable
@@ -139,7 +153,7 @@ class SlotWidget(ttk.Frame):
         self._eta_var.set("")
         self._btn.configure(text="Start", state=NORMAL, bootstyle="success-outline")
         self._verify_btn.configure(
-            text="Verify Disk", state=NORMAL, bootstyle="info-outline"
+            text=self._verify_label, state=NORMAL, bootstyle="info-outline"
         )
 
     def set_awaiting_confirm(self, display: str):
@@ -154,7 +168,7 @@ class SlotWidget(ttk.Frame):
         self._speed_var.set("")
         self._eta_var.set("")
         self._btn.configure(text="Start", state=DISABLED, bootstyle="outline")
-        self._verify_btn.configure(text="Verify Disk", state=DISABLED, bootstyle="outline")
+        self._verify_btn.configure(text=self._verify_label, state=DISABLED, bootstyle="outline")
 
     def confirm(self):
         """Operator confirmed - drop into the normal ready state (Start
@@ -166,7 +180,7 @@ class SlotWidget(ttk.Frame):
         self._status_lbl.configure(cursor="")
         self._btn.configure(text="Start", state=NORMAL, bootstyle="success-outline")
         self._verify_btn.configure(
-            text="Verify Disk", state=NORMAL, bootstyle="info-outline"
+            text=self._verify_label, state=NORMAL, bootstyle="info-outline"
         )
 
     def set_progress(self, pct: int):
@@ -195,15 +209,32 @@ class SlotWidget(ttk.Frame):
         self._set_status(status)
         if status == CloneStatus.QUEUED:
             self._btn.configure(text="Cancel", state=NORMAL, bootstyle="warning-outline")
-            self._verify_btn.configure(text="Verify Disk", state=DISABLED, bootstyle="outline")
+            self._verify_btn.configure(text=self._verify_label, state=DISABLED, bootstyle="outline")
         elif status == CloneStatus.RUNNING:
             self._btn.configure(text="Stop", state=NORMAL, bootstyle="danger-outline")
-            self._verify_btn.configure(text="Verify Disk", state=DISABLED, bootstyle="outline")
+            self._verify_btn.configure(text=self._verify_label, state=DISABLED, bootstyle="outline")
         elif status in (CloneStatus.DONE, CloneStatus.FAILED, CloneStatus.STOPPED):
             self._btn.configure(text="Start", state=NORMAL, bootstyle="success-outline")
             self._verify_btn.configure(
-                text="Verify Disk", state=NORMAL, bootstyle="info-outline"
+                text=self._verify_label, state=NORMAL, bootstyle="info-outline"
             )
+
+    def set_actions(self, *, start_label="Start", start_enabled=True,
+                    verify_label=None, verify_enabled=False):
+        """Set operation-specific labels without changing flash callback wiring."""
+        self._start_label = start_label
+        if verify_label is not None:
+            self._verify_label = verify_label
+        self._btn.configure(
+            text=start_label,
+            state=NORMAL if start_enabled else DISABLED,
+            bootstyle="success-outline" if start_enabled else "outline",
+        )
+        self._verify_btn.configure(
+            text=self._verify_label,
+            state=NORMAL if verify_enabled else DISABLED,
+            bootstyle="info-outline" if verify_enabled else "outline",
+        )
 
     def set_verifying(self):
         self._status_lbl.configure(text="Verifying", bootstyle="info-inverse")
@@ -214,6 +245,8 @@ class SlotWidget(ttk.Frame):
 
     def _set_status(self, status: CloneStatus):
         style, text = STATUS_STYLE.get(status, ("secondary", "—"))
+        if status == CloneStatus.RUNNING:
+            text = self._operation_label[:9]
         self._status_lbl.configure(text=text, bootstyle=f"{style}-inverse")
 
     def _set_ready_badge(self):
@@ -224,7 +257,7 @@ class SlotWidget(ttk.Frame):
 
     def _on_btn_click(self):
         text = self._btn.cget("text")
-        if text == "Start":
+        if text == self._start_label:
             self._on_start(self._idx)
         else:
             self._on_stop(self._idx)

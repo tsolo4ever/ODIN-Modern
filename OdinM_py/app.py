@@ -133,6 +133,10 @@ class OdinMApp:
             thread = worker._thread
             if thread is not None:
                 thread.join()
+        window = getattr(self, "_window", None)
+        stop_erase = getattr(window, "stop_guarded_erase_and_join", None)
+        if stop_erase is not None:
+            stop_erase()
         self._confirmation.close()
 
     # ── callback wiring ───────────────────────────────────────────────────────

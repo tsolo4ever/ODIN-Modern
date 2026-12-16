@@ -81,7 +81,9 @@ _k32.CloseHandle.argtypes = [wintypes.HANDLE]
 
 def _err(msg):
     e = ctypes.get_last_error()
-    return OSError(f"{msg} (err={e}: {ctypes.FormatError(e)})")
+    error = OSError(f"{msg} (err={e}: {ctypes.FormatError(e)})")
+    error.winerror = e
+    return error
 
 
 class Win32Disk:
@@ -128,6 +130,20 @@ class Win32Disk:
         # Sectors, BytesPerSector -> BytesPerSector at offset 20
         bps = struct.unpack_from("<I", buf.raw, 20)[0]
         return bps if bps in (512, 1024, 2048, 4096) else 512
+
+    @property
+    def adapter_max_transfer_bytes(self) -> int:
+        query = ctypes.create_string_buffer(struct.pack("<III", 1, 0, 0))
+        buf = ctypes.create_string_buffer(64)
+        ok, count = self._ioctl(IOCTL_STORAGE_QUERY_PROPERTY, buf, query)
+        if not ok:
+            raise _err("storage adapter transfer limit query failed")
+        if count < 20:
+            raise OSError("storage adapter transfer limit is incomplete")
+        _version, size, maximum, _pages, _alignment = struct.unpack_from("<IIIII", buf.raw)
+        if size < 20 or maximum <= 0:
+            raise OSError("storage adapter transfer limit is invalid")
+        return maximum
 
     @property
     def media_type(self) -> int:
