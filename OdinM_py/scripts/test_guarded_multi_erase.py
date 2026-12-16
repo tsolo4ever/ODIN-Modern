@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import erase_worker as erase_module  # noqa: E402
+import erase_report as report_module  # noqa: E402
 from erase_report import EraseReportError, EraseReportStore  # noqa: E402
 from confirmed_disk import isolate_disk  # noqa: E402
 from erase_worker import (  # noqa: E402
@@ -168,6 +169,64 @@ def test_clear_writes_and_reads_back_entire_addressable_disk(removable):
         assert report["associated_smart_card"]["destruction_status"] == "not_attested"
 
 
+def test_completed_clear_named_only_after_verification_and_report_size_limited():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        result, _, _ = clear_with_fakes(disk(), protected, reports)
+        assert result.report_path.parent == reports.root / "Clear"
+        assert result.report_path.name.startswith("Clear_Synthetic_Disk_SERIAL-3_")
+        assert len(list((reports.root / "Clear").glob("*.json"))) == 1
+        original = result.report_path.read_bytes()
+        report = reports.load(result.report_path)
+        report["notes"] = "X" * report_module.REPORT_LIMIT_BYTES
+        with pytest.raises(EraseReportError, match="exceeds"):
+            reports.save(disk(), report)
+        assert result.report_path.read_bytes() == original
+
+
+def test_protected_report_root_requires_exact_baseline_match(monkeypatch):
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        monkeypatch.setattr(report_module, "ODIN_REPORT_ROOT", root)
+        protected = ProtectedHardwareStore(root / "guarded_protected_hardware.json")
+        report_disk = disk(1, system_reasons=("protected Windows storage",))
+        protected.save([ProtectedRecord.from_disk(report_disk, "2026-12-15T00:00:00+00:00")])
+        reports = EraseReportStore(
+            root, disk_number_provider=lambda _path: 1,
+            system_disk_provider=lambda: 0,
+            inventory_provider=lambda: [disk(0), report_disk, disk(3)],
+        )
+        assert reports.ensure_root_safe() == 1
+        reports.ensure_safe(disk(3))
+        with pytest.raises(EraseReportError, match="selected target"):
+            reports.ensure_safe(report_disk)
+        changed = disk(1, location="different")
+        reports.inventory_provider = lambda: [disk(0), changed, disk(3)]
+        with pytest.raises(EraseReportError, match="baseline"):
+            reports.ensure_root_safe()
+        reports.inventory_provider = lambda: [disk(0), report_disk, report_disk]
+        with pytest.raises(EraseReportError, match="ambiguous"):
+            reports.ensure_root_safe()
+
+
+def test_oversized_clear_record_is_rejected_before_disk_access():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        calls = []
+        with pytest.raises(EraseReportError, match="exceeds"):
+            run_clear(
+                disk(), protected, reports, confirmed_disk_number=3,
+                operator="Operator One", media_label="X" * report_module.REPORT_LIMIT_BYTES,
+                should_cancel=lambda: False,
+                inventory_provider=lambda: [disk(0), disk()],
+                isolate_provider=lambda *_a, **_k: calls.append("isolate"),
+                disk_factory=lambda *_a, **_k: calls.append("open"),
+                bridge_probe=lambda: False,
+            )
+        assert calls == []
+        assert not list((reports.root / "Clear").glob("*.json"))
+
+
 @pytest.mark.parametrize("inventory", [
     lambda target: [disk(0), replace(target, system_reasons=("Windows boot disk",))],
     lambda target: [disk(0), replace(target, classification_complete=False)],
@@ -282,7 +341,7 @@ def test_target_change_after_isolation_never_opens_raw_disk():
                 bridge_probe=lambda: False,
             )
         assert calls == ["isolate"]
-        report_files = list(reports.root.glob("*.json"))
+        report_files = list((reports.root / "Clear").glob("*.json"))
         assert len(report_files) == 1
         assert json.loads(report_files[0].read_text(encoding="utf-8"))["status"] == "failed_before_change"
 
