@@ -28,6 +28,7 @@ from guarded_flash_safety import (
     scan_system_hardware,
 )
 from ui.slot_widget import SlotWidget
+from ui.crystaldiskinfo_paste import CrystalDiskInfoPasteDialog
 
 
 MODE_ERASE = "Guarded Multi Erase - Physical Drives & Removable"
@@ -965,6 +966,22 @@ class GuardedMultiEraseFrame(ttk.Frame):
             variable=matched,
         ).grid(row=6, column=0, columnspan=2, sticky=W, padx=10, pady=7)
 
+        def open_paste_window() -> None:
+            identity = card if isinstance(card, dict) else target
+
+            def apply_parsed(result) -> None:
+                fields["identity"].set(result.observed_identity)
+                fields["status"].set(result.health_status)
+                fields["raw05"].set(result.smart_05_raw_hex)
+                matched.set(False)
+
+            CrystalDiskInfoPasteDialog(
+                window, model=str(identity.get("model") or ""),
+                serial=str(identity.get("serial") or ""),
+                firmware=str(identity.get("firmware") or ""),
+                on_parsed=apply_parsed,
+            )
+
         def save_review() -> None:
             try:
                 review = record_clear_health_review(
@@ -997,6 +1014,8 @@ class GuardedMultiEraseFrame(ttk.Frame):
             )
             window.destroy()
 
+        ttk.Button(window, text="Paste CrystalDiskInfo Report",
+                   command=open_paste_window).grid(row=7, column=0, sticky=W, padx=10, pady=10)
         ttk.Button(window, text="Record Health Review", bootstyle="info",
                    command=save_review).grid(row=7, column=1, sticky=W, padx=10, pady=10)
 

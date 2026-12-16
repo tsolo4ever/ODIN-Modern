@@ -191,6 +191,32 @@ def test_saved_clear_reenables_destroy_after_target_refresh(root, tmp_path, monk
         assert panel._health_window.cget("background") == ttk.Style().colors.bg
         heading = panel._health_window.grid_slaves(row=0, column=0)[0]
         assert "completed; full read-back passed" in heading.cget("text")
+        paste_button = panel._health_window.grid_slaves(row=7, column=0)[0]
+        paste_button.invoke()
+        paste_window = next(
+            child for child in panel._health_window.winfo_children()
+            if isinstance(child, erase_ui.CrystalDiskInfoPasteDialog)
+        )
+        assert paste_window.cget("background") == ttk.Style().colors.bg
+        synthetic_report = (
+            "CrystalDiskInfo 9.9.2 x64\n"
+            + "-" * 60 + "\n(01) Windows Disk\n" + "-" * 60 + "\n"
+            "Model : Windows Disk\nSerial Number : SYSTEM-1\nHealth Status : Bad\n"
+            "05 100 100 __1 000000000099 Reallocated Sectors Count\n"
+            + "-" * 60 + "\n(02) Synthetic USB\n" + "-" * 60 + "\n"
+            "Model : Synthetic USB\nSerial Number : SERIAL-2\nHealth Status : Good\n"
+            "05 100 100 __1 000000000000 Reallocated Sectors Count\n"
+        )
+        paste_window.text_box.insert("1.0", synthetic_report)
+        paste_window.parse_button.invoke()
+        assert not paste_window.winfo_exists()
+        assert panel._health_window.grid_slaves(row=1, column=1)[0].get() == (
+            "Synthetic USB serial SERIAL-2"
+        )
+        assert panel._health_window.grid_slaves(row=2, column=1)[0].get() == "Good"
+        assert panel._health_window.grid_slaves(row=3, column=1)[0].get() == "000000000000"
+        assert not panel._health_window.grid_slaves(row=6, column=0)[0].instate(["selected"])
+        assert "health_reviews" not in panel._reports.load(path)
     finally:
         panel.destroy()
 
