@@ -114,7 +114,10 @@ def test_cfast_card_identity_is_shown_and_typed_before_queue(root, tmp_path, mon
     try:
         panel._clear_slots()
         reader = disk(2)
-        reader = DiskIdentity(**{**asdict(reader), "model": "SanDisk CFast SDDR-299"})
+        reader = DiskIdentity(**{
+            **asdict(reader), "model": "SanDisk CFast SDDR-299",
+            "mounted_volumes": ("E:\\",),
+        })
         media = erase_ui.EraseMediaIdentity("CFast 3ME4", "CARD-ONE", "L19325G", 4096)
         monkeypatch.setattr(
             erase_ui, "list_guarded_candidates",
@@ -124,6 +127,14 @@ def test_cfast_card_identity_is_shown_and_typed_before_queue(root, tmp_path, mon
         panel._show_targets(panel._scan_targets())
         assert panel._media_by_slot == [media]
         assert "CARD-ONE" in panel._slots[0]._info_var.get()
+        assert "E:\\" not in panel._slots[0]._info_var.get()
+        copy_button = next(
+            child for child in panel._slots[0].winfo_children()
+            if isinstance(child, ttk.Button) and child.cget("text") == "Copy ID"
+        )
+        copy_button.invoke()
+        assert root.clipboard_get() == "2 CARD-ONE"
+        assert not panel._queue and not panel._workers
         panel._operator_var.set("Synthetic operator")
         answers = iter([
             "Bank Buster 1.02-68645", "photo-1", "game ID 1.02-68645", "2",

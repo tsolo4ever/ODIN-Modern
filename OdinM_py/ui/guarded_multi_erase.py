@@ -351,16 +351,37 @@ class GuardedMultiEraseFrame(ttk.Frame):
             )
             row.grid(row=idx, column=0, sticky=EW, padx=4, pady=2)
             row.set_drive(self._slot_description(idx))
+            ttk.Button(
+                row, text="Copy ID", width=8, bootstyle="secondary-outline",
+                command=lambda slot=idx: self._copy_authorization(slot),
+            ).grid(row=1, column=2, sticky=W, padx=(0, 8), pady=(0, 4))
             self._slots.append(row)
         self._on_level_change()
-        self._set_status(f"{len(self._disks)} guarded target(s). Each requires typed authorization.")
+        self._set_status(f"{len(self._disks)} guarded target(s). Each requires operator authorization.")
 
     def _slot_description(self, idx: int) -> str:
-        label = self._disks[idx].description
+        disk = self._disks[idx]
         media = self._media_by_slot[idx]
-        if media is not None:
-            label += f" | Card: {media.model}, serial {media.serial}"
-        return label
+        model = media.model if media is not None else disk.model
+        serial = media.serial if media is not None else disk.serial
+        if len(model) > 32:
+            model = model[:29] + "..."
+        size = (f"{disk.size_bytes / 1_000_000_000:.1f} GB"
+                if disk.size_bytes >= 1_000_000_000 else f"{disk.size_bytes} bytes")
+        return f"Disk {disk.disk_number}: {model} | {serial} | {size}"
+
+    def _authorization_text(self, idx: int) -> str:
+        disk = self._disks[idx]
+        media = self._media_by_slot[idx]
+        return f"{disk.disk_number} {media.serial}" if media is not None else str(disk.disk_number)
+
+    def _copy_authorization(self, idx: int) -> None:
+        if not self._active or not self._baseline_ready or idx >= len(self._disks):
+            return
+        self.clipboard_clear()
+        self.clipboard_append(self._authorization_text(idx))
+        self.update_idletasks()
+        self._set_status(f"Copied authorization text for Disk {self._disks[idx].disk_number}.")
 
     def _on_level_change(self, _event=None) -> None:
         level = EraseLevel(self._level_var.get())
@@ -452,14 +473,14 @@ class GuardedMultiEraseFrame(ttk.Frame):
                f"Verified Clear: {clear['attempt_id']} at {clear['completed_utc']}. "
                "Confirm this media has not been written to or reused since that Clear. "
                "This records a pending physical-destruction handoff; it does not erase the disk.")
-            + (f"\n\nType '{disk.disk_number} {media.serial}' to authorize:"
+            + (f"\n\nPaste or type '{self._authorization_text(idx)}' to authorize:"
                if media is not None else
-               f"\n\nType disk number {disk.disk_number} to authorize:")
+               f"\n\nPaste or type disk number {disk.disk_number} to authorize:")
         )
         entered = simpledialog.askstring(
             f"Authorize {level.value}", message, parent=self.winfo_toplevel(),
         )
-        expected_entry = f"{disk.disk_number} {media.serial}" if media is not None else str(disk.disk_number)
+        expected_entry = self._authorization_text(idx)
         if entered is None or entered.strip() != expected_entry:
             self._log(f"[Disk {disk.disk_number}] Authorization declined or incorrect.")
             return None
