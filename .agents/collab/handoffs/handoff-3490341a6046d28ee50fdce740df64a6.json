@@ -1,0 +1,30 @@
+{
+  "created_at": "2026-11-11T13:02:01.682071Z",
+  "data": {
+    "acknowledgement_requested": false,
+    "agent_name": "Codex commit review",
+    "blockers": [],
+    "completed_items": [
+      "Review and tested-source commit complete: ad67775. Software checks/build passed; physical acceptance remains outside this sweep. Settings/hardware records/build stamps preserved."
+    ],
+    "evidence_links": [],
+    "git_base": "",
+    "git_head": "",
+    "next_steps": [],
+    "open_questions": [],
+    "reason": "",
+    "relevant_paths": [],
+    "status": "completed",
+    "summary": "Review and tested-source commit complete: ad67775. Software checks/build passed; physical acceptance remains outside this sweep. Settings/hardware records/build stamps preserved.",
+    "target_agent_label": "",
+    "target_reader_id": "",
+    "task_id": "task-23fd0dc6804546baf5bd7f70344980f4",
+    "validation_checkpoint_ids": []
+  },
+  "prefix": "active",
+  "record_id": "handoff-3490341a6046d28ee50fdce740df64a6",
+  "record_type": "handoff",
+  "request_fingerprint": "f550a393bccda571b0030f061632e23ec82a6108e2cca894ee300eb484c59864",
+  "schema_version": 2,
+  "session_id": "ddace38a-5d01-4e15-9128-baf2ebc06004"
+}

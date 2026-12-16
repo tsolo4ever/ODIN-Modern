@@ -1,0 +1,63 @@
+{
+  "created_at": "2026-11-22T05:49:22.822111Z",
+  "data": {
+    "agent_name": "Codex",
+    "commands": [
+      {
+        "exit_code": 0,
+        "name": "18 focused OdinM_py Python 3.12 test scripts",
+        "summary": "206 checks, including success plus raw mismatch, policy mismatch, cancellation, signature verification failure, and refresh failure. Automount mutex test uses a unique test-only mutex while live Odin remains open."
+      },
+      {
+        "exit_code": 0,
+        "name": "ruff check; compileall; git diff --check (changed Python paths)",
+        "summary": "Changed-source lint, syntax and whitespace checks passed."
+      },
+      {
+        "exit_code": 0,
+        "name": "MSBuild ODIN.sln Debug x64",
+        "summary": "Build passed after edits."
+      },
+      {
+        "exit_code": 0,
+        "name": "PyInstaller OdinM_py.spec --clean with separate work/dist paths",
+        "summary": "22,299,967 bytes. Archive code parity checked for main, app, guarded_restore, guarded_flash_safety, confirmed_disk, automount_guard."
+      }
+    ],
+    "completed_items": [],
+    "evidence_links": [
+      {
+        "kind": "repository",
+        "target": "OdinM_py/guarded_restore.py"
+      },
+      {
+        "kind": "repository",
+        "target": "OdinM_py/guarded_flash_safety.py"
+      },
+      {
+        "kind": "repository",
+        "target": "OdinM_py/scripts/test_confirm_isolation.py"
+      }
+    ],
+    "findings": [],
+    "git_base": "",
+    "git_head": "",
+    "kind": "validation",
+    "next_steps": [],
+    "open_questions": [],
+    "relevant_paths": [],
+    "resolves_checkpoint_ids": [],
+    "risks": [
+      "Physical multi-card read-back not yet run with new build.",
+      "Existing Confirm locks remain, but Windows re-enumeration may introduce replacement volume objects."
+    ],
+    "summary": "206 focused checks and packaged code parity pass. Separate executable is ready for physical flash test.",
+    "task_id": "task-dbdfbc95c4cb7c3ae59d078177ee65c4"
+  },
+  "prefix": "active",
+  "record_id": "checkpoint-ec54c55682d0a80734916ac1ca07e222",
+  "record_type": "checkpoint",
+  "request_fingerprint": "b10760bece27542c39a6fe4fda42f33ff76cdf83d3f70bd02410555052b7ee5f",
+  "schema_version": 2,
+  "session_id": "140d9d36-b33e-4365-a16b-dd1ded8cdcf3"
+}

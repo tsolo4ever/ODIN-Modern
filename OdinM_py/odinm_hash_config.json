@@ -72,5 +72,34 @@
         "sha256_fail": true
       }
     }
+  },
+  "d:\\cards\\old img\\15.0.6.2.img": {
+    "filename": "15.0.6.2.img",
+    "partitions": {
+      "0": {
+        "sha1_value": "",
+        "sha1_enabled": false,
+        "sha1_fail": false,
+        "sha256_value": "",
+        "sha256_enabled": false,
+        "sha256_fail": false
+      },
+      "1": {
+        "sha1_value": "f26e9c0553c02ff353803c1dd937b3ac154f4616",
+        "sha1_enabled": true,
+        "sha1_fail": false,
+        "sha256_value": "25433260cf36731da2aeab44fdddf91896f2ff17bd080e2fb64add2e943b8b6d",
+        "sha256_enabled": true,
+        "sha256_fail": true
+      },
+      "2": {
+        "sha1_value": "1208bd01a7cb6546c131cb8d1eaaaf7aa0fe6cee",
+        "sha1_enabled": true,
+        "sha1_fail": false,
+        "sha256_value": "e3bf825a1162ce015eb2c5cc0e3a7ca000db20312c66fb9723d1b7dcb7eb091f",
+        "sha256_enabled": true,
+        "sha256_fail": true
+      }
+    }
   }
 }

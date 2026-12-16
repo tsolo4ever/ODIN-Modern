@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Reusable Rohitab API Monitor v2 filter for disk-image writing and verification.
+  Import with API Capture Filter > Open, like api-monitor-bv-flash-testing.xml.
+  API selections only: no breakpoints, argument overrides, or disk operations.
+
+  Monitor the intended flasher process. OdinM_py's built-in pyimager runs in
+  the UI process; also monitor its child process when using the ODINC engine.
+  KernelBase and Ntdll selections cover forwarded/native file-I/O paths.
+  A single underlying I/O can therefore appear at more than one API layer.
+
+  Configure buffer capture separately. Start with a 4096-byte per-buffer
+  limit for sector/header previews; do not capture every multi-megabyte data
+  block in full during a multi-gigabyte flash. Prefixes cannot prove a hash.
+  Retain the original capture together with the app log and hash settings.
+-->
+<ApiMonitor>
+  <CaptureFilter>
+    <Module Name="Kernel32.dll">
+      <!-- Image files, physical disks, volume handles, offsets and byte counts. -->
+      <Api Name="CreateFileA"/>
+      <Api Name="CreateFileW"/>
+      <Api Name="CreateFile2"/>
+      <Api Name="CloseHandle"/>
+      <Api Name="ReadFile"/>
+      <Api Name="ReadFileEx"/>
+      <Api Name="ReadFileScatter"/>
+      <Api Name="WriteFile"/>
+      <Api Name="WriteFileEx"/>
+      <Api Name="WriteFileGather"/>
+      <Api Name="SetFilePointer"/>
+      <Api Name="SetFilePointerEx"/>
+      <Api Name="GetFileSizeEx"/>
+      <Api Name="GetFileInformationByHandleEx"/>
+      <Api Name="SetEndOfFile"/>
+      <Api Name="FlushFileBuffers"/>
+      <!-- Volume lock/dismount, disk identity, geometry and property refresh. -->
+      <Api Name="DeviceIoControl"/>
+      <Api Name="GetLogicalDrives"/>
+      <Api Name="GetLogicalDriveStringsW"/>
+      <Api Name="GetDriveTypeW"/>
+      <Api Name="QueryDosDeviceW"/>
+      <Api Name="GetVolumeNameForVolumeMountPointW"/>
+      <Api Name="GetVolumePathNamesForVolumeNameW"/>
+      <Api Name="GetVolumeInformationW"/>
+      <Api Name="FindFirstVolumeW"/>
+      <Api Name="FindNextVolumeW"/>
+      <Api Name="FindVolumeClose"/>
+      <!-- Completion and cancellation for overlapped transfer engines. -->
+      <Api Name="GetOverlappedResult"/>
+      <Api Name="GetOverlappedResultEx"/>
+      <Api Name="CreateIoCompletionPort"/>
+      <Api Name="GetQueuedCompletionStatus"/>
+      <Api Name="GetQueuedCompletionStatusEx"/>
+      <Api Name="CancelIo"/>
+      <Api Name="CancelIoEx"/>
+      <Api Name="CancelSynchronousIo"/>
+      <!-- Native flashing helpers and command-line handoff. -->
+      <Api Name="CreateProcessA"/>
+      <Api Name="CreateProcessW"/>
+    </Module>
+    <Module Name="KernelBase.dll">
+      <Api Name="CreateFileA"/>
+      <Api Name="CreateFileW"/>
+      <Api Name="CloseHandle"/>
+      <Api Name="ReadFile"/>
+      <Api Name="WriteFile"/>
+      <Api Name="SetFilePointerEx"/>
+      <Api Name="FlushFileBuffers"/>
+      <Api Name="DeviceIoControl"/>
+      <Api Name="GetOverlappedResult"/>
+      <Api Name="CancelIoEx"/>
+    </Module>
+    <Module Name="Ntdll.dll">
+      <!-- Correlate native file handles with Win32 paths and actual transfers. -->
+      <Api Name="NtCreateFile"/>
+      <Api Name="NtOpenFile"/>
+      <Api Name="NtReadFile"/>
+      <Api Name="NtWriteFile"/>
+      <Api Name="NtDeviceIoControlFile"/>
+      <Api Name="NtFsControlFile"/>
+      <Api Name="NtFlushBuffersFile"/>
+      <Api Name="NtClose"/>
+    </Module>
+    <Module Name="SetupAPI.dll">
+      <Api Name="SetupDiGetClassDevsW"/>
+      <Api Name="SetupDiEnumDeviceInterfaces"/>
+      <Api Name="SetupDiGetDeviceInterfaceDetailW"/>
+      <Api Name="SetupDiEnumDeviceInfo"/>
+      <Api Name="SetupDiGetDeviceRegistryPropertyW"/>
+      <Api Name="SetupDiGetDeviceInstanceIdW"/>
+      <Api Name="SetupDiDestroyDeviceInfoList"/>
+    </Module>
+    <Module Name="Shell32.dll">
+      <Api Name="ShellExecuteA"/>
+      <Api Name="ShellExecuteW"/>
+      <Api Name="ShellExecuteExA"/>
+      <Api Name="ShellExecuteExW"/>
+    </Module>
+  </CaptureFilter>
+</ApiMonitor>

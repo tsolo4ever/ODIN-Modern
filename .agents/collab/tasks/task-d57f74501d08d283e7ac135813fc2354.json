@@ -1,0 +1,26 @@
+{
+  "created_at": "2026-11-21T09:20:54.032373Z",
+  "data": {
+    "agent_name": "Codex",
+    "expected_paths": [
+      "OdinM_py/main.py",
+      "OdinM_py/automount_guard.py",
+      "OdinM_py/guarded_restore.py",
+      "OdinM_py/app.py",
+      "OdinM_py/scripts/test_automount_guard.py",
+      "OdinM_py/scripts/test_retained_failure_locks.py"
+    ],
+    "plan_link": {
+      "kind": "repository",
+      "target": "OdinM_py/Implementations/FlashMountProtection/PLAN.md"
+    },
+    "scope": "Implement mountvol /N at startup, restore prior automount at normal close and startup exception, exclude simultaneous Odin owners, retain locks on failed/stopped raw restores, preserve exact hash failure and removal handling. Offline validation then package separate test executable; no disk writes or running-app replacement.",
+    "title": "Retain failed flash locks and guard automount during Odin lifetime"
+  },
+  "prefix": "active",
+  "record_id": "task-d57f74501d08d283e7ac135813fc2354",
+  "record_type": "task",
+  "request_fingerprint": "ae0b359caa05411e9e64ed5f94f856c8696c27a4c2983f2cf2112ea405d4d100",
+  "schema_version": 2,
+  "session_id": "7cecab6a-3728-47b7-b368-cef96bcc8a2f"
+}

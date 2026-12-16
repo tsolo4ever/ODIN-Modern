@@ -1,0 +1,53 @@
+{
+  "created_at": "2026-11-21T09:27:59.684709Z",
+  "data": {
+    "agent_name": "Codex",
+    "commands": [],
+    "completed_items": [
+      "Guarded mountvol /N startup and prior-policy restoration at normal close/exception exit.",
+      "Retained raw-target locks across failure/cancellation with UI ownership and removal cleanup.",
+      "151 focused checks, scoped lint/format/compile/whitespace, x64 Debug build, separate frozen build and code parity verification.",
+      "Plan lifecycle marked completed and review published to Agent Collab."
+    ],
+    "evidence_links": [
+      {
+        "kind": "repository",
+        "target": "OdinM_py/Implementations/FlashMountProtection/PLAN.md"
+      },
+      {
+        "kind": "repository",
+        "target": "OdinM_py/automount_guard.py"
+      },
+      {
+        "kind": "repository",
+        "target": "OdinM_py/scripts/test_automount_guard.py"
+      },
+      {
+        "kind": "repository",
+        "target": "OdinM_py/scripts/test_retained_failure_locks.py"
+      }
+    ],
+    "findings": [],
+    "git_base": "",
+    "git_head": "",
+    "kind": "completion",
+    "next_steps": [
+      "Close installed Odin and manually run separate test executable against intended removable target."
+    ],
+    "open_questions": [],
+    "relevant_paths": [],
+    "resolves_checkpoint_ids": [],
+    "risks": [
+      "No live automount command or hardware flash was performed in this work.",
+      "Hard process termination cannot run automount restoration; normal close is required."
+    ],
+    "summary": "Source implementation and separate configured test executable completed; installed app unchanged, operator flash acceptance pending.",
+    "task_id": "task-d57f74501d08d283e7ac135813fc2354"
+  },
+  "prefix": "active",
+  "record_id": "checkpoint-46c50190916c40bff0a88f203661cec4",
+  "record_type": "checkpoint",
+  "request_fingerprint": "0d9d243147009c1e47762370f6e913185d4a00aa7cced8a08f6598e829e39d76",
+  "schema_version": 2,
+  "session_id": "7cecab6a-3728-47b7-b368-cef96bcc8a2f"
+}

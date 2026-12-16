@@ -1,0 +1,18 @@
+{
+  "created_at": "2026-11-21T09:12:08.181785Z",
+  "data": {
+    "agent_name": "Codex",
+    "expected_paths": [
+      "OdinM_py/Implementations/ReadbackDiagnostics"
+    ],
+    "plan_link": null,
+    "scope": "User requested triggering/read-back diagnosis after native mandatory SHA-256 mismatch. Reproduce the same full raw image byte range read-only, with current target identity checks, hashes and byte differences. No flash, signature change, volume dismount, application deployment, commit or push.",
+    "title": "Read-only reproduction of Disk2 mandatory hash mismatch"
+  },
+  "prefix": "active",
+  "record_id": "task-7df002dbe924d513e2220d2827ad84c5",
+  "record_type": "task",
+  "request_fingerprint": "b5ecf02dbdf2c3531e1c7ac85f79d3619fa233876e97e1f44107700435b9f702",
+  "schema_version": 2,
+  "session_id": "4dc1edb2-f423-45a8-9160-15e674a33367"
+}

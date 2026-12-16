@@ -1,0 +1,80 @@
+{
+  "created_at": "2026-11-21T10:10:16.683215Z",
+  "data": {
+    "agent_name": "Codex",
+    "commands": [
+      {
+        "exit_code": 0,
+        "name": "Python3.12 scripts: test_confirm_isolation, test_automount_guard, test_retained_failure_locks, test_guarded_restore, test_guarded_restore_integration, test_manual_verify_button, test_drive_slot_stability, test_concurrent_flash_volume_scope, test_confirm_lock, test_runtime_interlock, test_guarded_flash_mode, test_guarded_flash_safety, test_engine_wiring, test_auto_clone_delay, test_grace_period_auto_reclaim, test_max_disks_cap, test_max_disks_probe_limit, test_partition_target_verify",
+        "summary": "205 checks across18 scripts; injected fake isolation for synthetic UI Confirm. 16 new behavioral tests."
+      },
+      {
+        "exit_code": 0,
+        "name": ".venv/Scripts/python.exe -m ruff check (15 changed Python files)",
+        "summary": "Scoped lint passed."
+      },
+      {
+        "exit_code": 0,
+        "name": ".venv/Scripts/python.exe -m compileall -q (15 changed Python files)",
+        "summary": "Compilation passed with verified Python3.12.10."
+      },
+      {
+        "exit_code": 0,
+        "name": ".venv/Scripts/python.exe -m ruff format --check confirmed_disk.py test_confirm_isolation.py _confirmation_test_support.py",
+        "summary": "New module and test formatting passed; existing large sources not broadly reformatted."
+      },
+      {
+        "exit_code": 0,
+        "name": "git diff --check -- (changed source/test paths)",
+        "summary": "Changed source whitespace passed; unrelated runtime/generated files excluded."
+      },
+      {
+        "exit_code": 0,
+        "name": "MSBuild.exe ODIN.sln /p:Configuration=Debug /p:Platform=x64 /m /nologo",
+        "summary": "Build passed after file edits and at completion."
+      },
+      {
+        "exit_code": 0,
+        "name": "PyInstaller OdinM_py.spec with separate Implementations/ConfirmIsolation build/dist paths",
+        "summary": "22,138,102-byte exe; SHA256 dcb9686356ca2b5652edf74a84532a244713b55795fcaa373d5f7caba3a9163f. Archived production modules equal compiled source."
+      }
+    ],
+    "completed_items": [],
+    "evidence_links": [
+      {
+        "kind": "repository",
+        "target": "OdinM_py/Implementations/ConfirmIsolation/PLAN.md"
+      },
+      {
+        "kind": "repository",
+        "target": "OdinM_py/scripts/test_confirm_isolation.py"
+      },
+      {
+        "kind": "repository",
+        "target": "OdinM_py/scripts/_confirmation_test_support.py"
+      }
+    ],
+    "findings": [],
+    "git_base": "",
+    "git_head": "",
+    "kind": "validation",
+    "next_steps": [],
+    "open_questions": [],
+    "relevant_paths": [],
+    "resolves_checkpoint_ids": [],
+    "risks": [
+      "Hardware acceptance pending, especially new volume objects after rewritten partition layout.",
+      "Isolation blocks filesystem access on held volume objects, not administrator raw-device access or hardware discovery.",
+      "Mount removal persists as with manual /D; global policy restoration on normal close is separate.",
+      "No installed/running executable replaced; source changes uncommitted."
+    ],
+    "summary": "205 focused checks and packaged source parity passed for unconfirmed refresh and Confirm isolation; no live hardware mutations.",
+    "task_id": "task-0bc1cf149ca7360342d66afe52d95ad8"
+  },
+  "prefix": "active",
+  "record_id": "checkpoint-562adacb88b123294f70a9b7e6d84642",
+  "record_type": "checkpoint",
+  "request_fingerprint": "1ab401354fa255d3f7fd87ee59d59b25c7244fcb609e4757d85be58bc2bab820",
+  "schema_version": 2,
+  "session_id": "7673fd78-7837-409d-af8b-ebd269f02f5f"
+}

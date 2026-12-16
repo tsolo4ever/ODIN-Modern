@@ -37,6 +37,7 @@ from guarded_flash_safety import (
 )
 from partition_reader import PartitionReadError, read_mbr_partitions_strict
 from hash_config import HashConfig
+from iso_image import is_prepared_iso_image
 from odin_container import has_odin_magic
 from odin_worker import (
     OdinRestoreOperationError,
@@ -199,7 +200,8 @@ def requires_native_restore(image_path: str | os.PathLike[str]) -> bool:
     path = Path(image_path)
     name = path.name.casefold()
     return (
-        has_odin_magic(path)
+        is_prepared_iso_image(path)
+        or has_odin_magic(path)
         or name.endswith(ARCHIVE_SUFFIX)
         or name.endswith(".compact.img")
     )
@@ -801,6 +803,8 @@ def preflight_image(
         raise GuardedImageError("target capacity is unavailable")
     log = on_log or (lambda _line: None)
     lower_name = path.name.casefold()
+    if lower_name.endswith(".iso"):
+        raise GuardedImageError("Prepare this ISO through Browse in Multi Flash first.")
 
     if has_odin_magic(path):
         try:
@@ -1634,7 +1638,8 @@ class MultiFlashNativeRestoreWorker:
         self._expected_size = expected_size
         self._expected_serial = expected_serial
         self._expected_model = expected_model
-        self._randomize_signature = randomize_signature
+        self.preserves_disk_signature = is_prepared_iso_image(image_path)
+        self._randomize_signature = randomize_signature and not self.preserves_disk_signature
         self._retain_volume_locks = retain_volume_locks
         self._isolation = isolation
         self._store = store or ProtectedHardwareStore()
@@ -1681,11 +1686,14 @@ class MultiFlashNativeRestoreWorker:
     def _run(self) -> None:
         plan: GuardedImagePlan | None = None
         try:
-            partitions = self._partition_policy_provider(self._image_path)
-            self._fire_log(
-                "Required partition verification configured for: "
-                + ", ".join(str(number) for number in partitions)
-            )
+            if self.preserves_disk_signature:
+                self._fire_log("Prepared ISO image will be verified byte-for-byte and kept intact.")
+            else:
+                partitions = self._partition_policy_provider(self._image_path)
+                self._fire_log(
+                    "Required partition verification configured for: "
+                    + ", ".join(str(number) for number in partitions)
+                )
             disk = self._target_provider(
                 self._disk_number,
                 self._image_path,
@@ -1705,6 +1713,8 @@ class MultiFlashNativeRestoreWorker:
             if self._cancel.is_set():
                 self.status = CloneStatus.STOPPED
                 return
+            if self.preserves_disk_signature and plan.image_format != "raw":
+                raise GuardedRestoreError("A prepared ISO must be a raw USB disk image.")
             self._fire_log(f"Preflight passed: {plan.summary}")
             if self._retain_volume_locks and plan.image_format in {
                 "odin-used-block",

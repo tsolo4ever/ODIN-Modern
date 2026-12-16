@@ -1,0 +1,45 @@
+{
+  "created_at": "2026-11-22T07:10:49.235382Z",
+  "data": {
+    "agent_name": "Codex",
+    "commands": [
+      {
+        "exit_code": 0,
+        "name": "Check ordered stage markers in operator-provided flash log",
+        "summary": "All 4 exact source SHA-256 matches, configured SHA-1/SHA-256 passes, 4 distinct read-back signatures, Windows refresh and retained-lock messages. Zero failure lines."
+      }
+    ],
+    "completed_items": [],
+    "evidence_links": [
+      {
+        "kind": "repository",
+        "target": "OdinM_py/guarded_restore.py"
+      },
+      {
+        "kind": "repository",
+        "target": "OdinM_py/scripts/test_confirm_isolation.py"
+      }
+    ],
+    "findings": [
+      "Three simultaneous slots plus a queued fourth finished Done.",
+      "7,969,177,600 bytes read back per card before signature finalization.",
+      "Finished-state lock retention reported by Odin. Later snapshot had no disk 2\u20135, so no independent post-refresh lock probe."
+    ],
+    "git_base": "",
+    "git_head": "",
+    "kind": "validation",
+    "next_steps": [],
+    "open_questions": [],
+    "relevant_paths": [],
+    "resolves_checkpoint_ids": [],
+    "risks": [],
+    "summary": "Operator hardware test passed all four cards with exact read-back before unique MBR signature and Windows refresh.",
+    "task_id": "task-dbdfbc95c4cb7c3ae59d078177ee65c4"
+  },
+  "prefix": "active",
+  "record_id": "checkpoint-586c5e27080c8102028d4ff775bd357f",
+  "record_type": "checkpoint",
+  "request_fingerprint": "3c3280e8fc041321a0949635d67ad23de8461134615197993a80afd989485c89",
+  "schema_version": 2,
+  "session_id": "cb6be284-f3ea-48f6-be71-4d8a6439cd84"
+}

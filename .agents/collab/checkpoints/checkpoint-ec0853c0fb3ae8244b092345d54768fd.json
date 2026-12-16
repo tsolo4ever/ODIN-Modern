@@ -1,0 +1,48 @@
+{
+  "created_at": "2026-11-21T09:12:08.316351Z",
+  "data": {
+    "agent_name": "Codex",
+    "commands": [],
+    "completed_items": [
+      "Verified current Disk2/E target identity, exact 7,969,177,600-byte size and partition layout.",
+      "Read complete image and target through read-only handles; preserved hashes and first differing offset.",
+      "Re-read one 8 MiB region; found exactly four changed bytes in WPSettings.dat and IndexerVolumeGuid access dates.",
+      "Patched those four bytes in memory while re-hashing source; exact whole-target SHA-256 reproduced.",
+      "Eight synthetic comparison/identity/preservation tests, Ruff lint/format and required x64 Debug build pass."
+    ],
+    "evidence_links": [
+      {
+        "kind": "repository",
+        "target": "OdinM_py/Implementations/ReadbackDiagnostics/reports/disk2-20261121-030225-a70c302d04554f699801e8d01a018226.json"
+      },
+      {
+        "kind": "repository",
+        "target": "OdinM_py/Implementations/ReadbackDiagnostics/reports/disk2-range-d2bcea1f0fe34b2ba9a1fd90637e8004.json"
+      },
+      {
+        "kind": "repository",
+        "target": "OdinM_py/Implementations/ReadbackDiagnostics/reports/disk2-four-date-byte-proof-20261121.json"
+      }
+    ],
+    "findings": [],
+    "git_base": "",
+    "git_head": "",
+    "kind": "completion",
+    "next_steps": [],
+    "open_questions": [],
+    "relevant_paths": [],
+    "resolves_checkpoint_ids": [],
+    "risks": [
+      "The date-change timing relative to the original failure is not proven by post-failure reads.",
+      "No application behavior change or another flash performed; no commit/push."
+    ],
+    "summary": "Read-only full-range comparison reproduces SHA mismatch; two FAT last-access date fields (four bytes) exactly reproduce entire target hash.",
+    "task_id": "task-7df002dbe924d513e2220d2827ad84c5"
+  },
+  "prefix": "active",
+  "record_id": "checkpoint-ec0853c0fb3ae8244b092345d54768fd",
+  "record_type": "checkpoint",
+  "request_fingerprint": "af09a3c8d1964fc1f6a853c7cdacbc9235a607bbbac02cd94f460503b08190c1",
+  "schema_version": 2,
+  "session_id": "4dc1edb2-f423-45a8-9160-15e674a33367"
+}

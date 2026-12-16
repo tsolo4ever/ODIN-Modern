@@ -1,0 +1,32 @@
+{
+  "created_at": "2026-11-22T05:49:22.962537Z",
+  "data": {
+    "agent_name": "Codex",
+    "commands": [],
+    "completed_items": [
+      "Raw and policy verification before unique MBR signature write and verification, then Windows refresh.",
+      "Preserved Confirm locks on verification, signature and refresh failure.",
+      "Separate validated test executable with auto-flash off and lock retention on."
+    ],
+    "evidence_links": [],
+    "findings": [],
+    "git_base": "",
+    "git_head": "",
+    "kind": "completion",
+    "next_steps": [
+      "Close existing Odin and run OdinM_py/Implementations/VerifyBeforeRefresh/dist/OdinM_py.exe for the requested hardware test."
+    ],
+    "open_questions": [],
+    "relevant_paths": [],
+    "resolves_checkpoint_ids": [],
+    "risks": [],
+    "summary": "Delivered isolated native verify-before-refresh code and separate test executable.",
+    "task_id": "task-dbdfbc95c4cb7c3ae59d078177ee65c4"
+  },
+  "prefix": "active",
+  "record_id": "checkpoint-b82ac0b58a3469a751f9d5bf747131d7",
+  "record_type": "checkpoint",
+  "request_fingerprint": "525b8f37e8c1e1d6162716fa7b55ac71f0e831fed9fa964f6ef03208a0b562c6",
+  "schema_version": 2,
+  "session_id": "140d9d36-b33e-4365-a16b-dd1ded8cdcf3"
+}

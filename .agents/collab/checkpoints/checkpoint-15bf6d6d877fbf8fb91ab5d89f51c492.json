@@ -1,0 +1,30 @@
+{
+  "created_at": "2026-11-11T13:01:37.786562Z",
+  "data": {
+    "agent_name": "Codex commit review",
+    "commands": [],
+    "completed_items": [
+      "Source fix committed as ad67775; 27 source-session, 8 archive, 18 UI wiring and 14 safety checks plus Debug/x64 build passed. Local settings and generated build stamps remain."
+    ],
+    "evidence_links": [],
+    "findings": [],
+    "git_base": "",
+    "git_head": "",
+    "kind": "validation",
+    "next_steps": [],
+    "open_questions": [],
+    "relevant_paths": [],
+    "resolves_checkpoint_ids": [],
+    "risks": [
+      "No source push or deployment performed; remaining live/physical acceptance is unchanged."
+    ],
+    "summary": "Source fix committed as ad67775; 27 source-session, 8 archive, 18 UI wiring and 14 safety checks plus Debug/x64 build passed. Local settings and generated build stamps remain.",
+    "task_id": "task-23fd0dc6804546baf5bd7f70344980f4"
+  },
+  "prefix": "active",
+  "record_id": "checkpoint-15bf6d6d877fbf8fb91ab5d89f51c492",
+  "record_type": "checkpoint",
+  "request_fingerprint": "1039c0b0835c6a9b1b8e472aa402e82b6854fbf19825957f32ba66536264c63c",
+  "schema_version": 2,
+  "session_id": "ddace38a-5d01-4e15-9128-baf2ebc06004"
+}

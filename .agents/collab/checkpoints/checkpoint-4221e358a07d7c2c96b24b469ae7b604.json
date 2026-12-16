@@ -1,0 +1,42 @@
+{
+  "created_at": "2026-11-21T10:10:16.758401Z",
+  "data": {
+    "agent_name": "Codex",
+    "commands": [],
+    "completed_items": [
+      "Unconfirmed refresh metadata, main-screen prompt redraw and flash-status mirror update.",
+      "Background Confirm GUID volume isolation with ownership/policy checks, rollback and fail-closed readiness.",
+      "App/native restore lease ownership across failure, stop, removal, reconnect and shutdown.",
+      "205 checks, scoped lint/compile/format/whitespace, x64 Debug and packaged code parity.",
+      "Plan lifecycle completed and review posted."
+    ],
+    "evidence_links": [
+      {
+        "kind": "repository",
+        "target": "OdinM_py/Implementations/ConfirmIsolation/PLAN.md"
+      }
+    ],
+    "findings": [],
+    "git_base": "",
+    "git_head": "",
+    "kind": "completion",
+    "next_steps": [
+      "Close current Odin, open separate ConfirmIsolation/dist/OdinM_py.exe, verify Refresh/Confirm and perform intended removable-media flash test."
+    ],
+    "open_questions": [],
+    "relevant_paths": [],
+    "resolves_checkpoint_ids": [],
+    "risks": [
+      "No live Confirm isolation or flash was triggered by the agent.",
+      "Full Windows write exclusion after layout changes requires physical acceptance."
+    ],
+    "summary": "Implemented both requested changes and produced validated separate test build; operator hardware acceptance remains.",
+    "task_id": "task-0bc1cf149ca7360342d66afe52d95ad8"
+  },
+  "prefix": "active",
+  "record_id": "checkpoint-4221e358a07d7c2c96b24b469ae7b604",
+  "record_type": "checkpoint",
+  "request_fingerprint": "9c5670826aa10c5cea67dc74eda62ae99d2afee242c10f6ff63f045597c5c979",
+  "schema_version": 2,
+  "session_id": "7673fd78-7837-409d-af8b-ebd269f02f5f"
+}

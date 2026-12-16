@@ -1,0 +1,96 @@
+{
+  "records": [
+    {
+      "description": "Disk 0: SAMSUNG MZ7LH1T9HMLT-00005, 1920383410176 bytes, SATA, D:\\, \\\\?\\Volume{1c6f2f20-2c74-01dd-9097-370e3a96ee00}\\",
+      "descriptor_key": "descriptor:793ab2998bb072758d13c4905ef13b43d66c90c4fef05cde2c80d2512368bd9a",
+      "disk_snapshot": {
+        "bus_name": "SATA",
+        "bus_type": 11,
+        "classification_complete": true,
+        "device_path": "\\\\?\\scsi#disk&ven_samsung&prod_mz7lh1t9hmlt-000#4&7892249&0&000100#{53f56307-b6bf-11d0-94f2-00a0c91efb8b}",
+        "disk_number": 0,
+        "location": "Integrated : Bus 0 : Device 23 : Function 0 : Adapter 0 : Port 0",
+        "manufacturer": "",
+        "model": "SAMSUNG MZ7LH1T9HMLT-00005",
+        "mounted_volumes": [
+          "D:\\",
+          "\\\\?\\Volume{1c6f2f20-2c74-01dd-9097-370e3a96ee00}\\"
+        ],
+        "removable": false,
+        "serial": "S455NB0M604941",
+        "size_bytes": 1920383410176,
+        "system_reasons": [],
+        "unique_id": "5002538E49609881"
+      },
+      "first_seen_utc": "2026-08-16T07:27:36.868326+00:00",
+      "last_seen_utc": "2026-08-16T07:27:36.868326+00:00",
+      "record_id": "unique:5002538e49609881",
+      "stable_key": "unique:5002538e49609881"
+    },
+    {
+      "description": "Disk 4: Msft Virtual Disk, 1073741824 bytes, File-backed virtual, V:\\, \\\\?\\Volume{3ab0621e-3cdb-4f50-9ecc-191f633d23e6}\\",
+      "descriptor_key": "descriptor:1515a5c1a025c0ec535be5af337438cb800eda4a1e9c5443886c210ae5e473a2",
+      "disk_snapshot": {
+        "bus_name": "File-backed virtual",
+        "bus_type": 15,
+        "classification_complete": true,
+        "device_path": "\\\\?\\scsi#disk&ven_msft&prod_virtual_disk#2&1f4adffe&0&000005#{53f56307-b6bf-11d0-94f2-00a0c91efb8b}",
+        "disk_number": 4,
+        "location": "D:\\DocumentVault.vhdx",
+        "manufacturer": "Msft",
+        "model": "Virtual Disk",
+        "mounted_volumes": [
+          "V:\\",
+          "\\\\?\\Volume{3ab0621e-3cdb-4f50-9ecc-191f633d23e6}\\"
+        ],
+        "removable": false,
+        "serial": "",
+        "size_bytes": 1073741824,
+        "system_reasons": [],
+        "unique_id": "60022480DA67926039931AFB71454597"
+      },
+      "first_seen_utc": "2026-08-16T07:27:36.868326+00:00",
+      "last_seen_utc": "2026-08-16T07:27:36.868326+00:00",
+      "record_id": "unique:60022480da67926039931afb71454597",
+      "stable_key": "unique:60022480da67926039931afb71454597"
+    },
+    {
+      "description": "Disk 1: SAMSUNG MZVLB256HAHQ-000H1, 256060514304 bytes, NVMe, C:\\, \\\\?\\Volume{5824f38c-8463-425d-a161-47244a94d270}\\, \\\\?\\Volume{e435638a-a37b-403c-bd9f-f77b295e624c}\\, \\\\?\\Volume{f38b9fd7-7851-4ad0-9e40-8d38d96ae394}\\",
+      "descriptor_key": "descriptor:d504a571aaac1dfedcf7abfac42c931201c2ae3a3fc8738175ab137b56d8922e",
+      "disk_snapshot": {
+        "bus_name": "NVMe",
+        "bus_type": 17,
+        "classification_complete": true,
+        "device_path": "\\\\?\\scsi#disk&ven_nvme&prod_samsung_mzvlb256#5&35256c5&0&000000#{53f56307-b6bf-11d0-94f2-00a0c91efb8b}",
+        "disk_number": 1,
+        "location": "PCI Slot 8 : Bus 2 : Device 0 : Function 0 : Adapter 1",
+        "manufacturer": "",
+        "model": "SAMSUNG MZVLB256HAHQ-000H1",
+        "mounted_volumes": [
+          "C:\\",
+          "\\\\?\\Volume{5824f38c-8463-425d-a161-47244a94d270}\\",
+          "\\\\?\\Volume{e435638a-a37b-403c-bd9f-f77b295e624c}\\",
+          "\\\\?\\Volume{f38b9fd7-7851-4ad0-9e40-8d38d96ae394}\\"
+        ],
+        "removable": false,
+        "serial": "0025_3883_91B1_DE4E.",
+        "size_bytes": 256060514304,
+        "system_reasons": [
+          "Windows boot disk",
+          "Windows boot partition",
+          "Windows recovery partition",
+          "Windows system disk",
+          "Windows system partition",
+          "active Windows volume",
+          "page-file volume"
+        ],
+        "unique_id": "eui.0025388391B1DE4E"
+      },
+      "first_seen_utc": "2026-08-16T07:27:36.868326+00:00",
+      "last_seen_utc": "2026-08-16T07:27:36.868326+00:00",
+      "record_id": "unique:eui.0025388391b1de4e",
+      "stable_key": "unique:eui.0025388391b1de4e"
+    }
+  ],
+  "schema_version": 1
+}

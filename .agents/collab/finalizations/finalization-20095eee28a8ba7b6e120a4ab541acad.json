@@ -1,0 +1,25 @@
+{
+  "created_at": "2026-11-11T13:02:01.730157Z",
+  "data": {
+    "handoff_id": "handoff-3490341a6046d28ee50fdce740df64a6",
+    "linked_validation": false,
+    "recovered": false,
+    "released_claims": [
+      "OdinM_py/Implementations/Used_Block_Source_Handoff_20261003.md",
+      "OdinM_py/pyimager_worker.py",
+      "OdinM_py/scripts/test_used_block_source_session.py",
+      "OdinM_py/ui/make_image_dialog.py",
+      "OdinM_py/used_block_archive.py",
+      "OdinM_py/used_block_source_session.py"
+    ],
+    "signed_out_at": "2026-11-11T13:02:01.714015Z",
+    "task_id": "task-23fd0dc6804546baf5bd7f70344980f4",
+    "warnings": []
+  },
+  "prefix": "active",
+  "record_id": "finalization-20095eee28a8ba7b6e120a4ab541acad",
+  "record_type": "finalization",
+  "request_fingerprint": "1f711d44909d31dc2bc02585f6d66c839071e0dfb232fff983bd278a0ddcd55e",
+  "schema_version": 2,
+  "session_id": "ddace38a-5d01-4e15-9128-baf2ebc06004"
+}

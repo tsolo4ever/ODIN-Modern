@@ -10,6 +10,7 @@ Top-level UI layout:
 import os
 import tkinter as tk
 from collections.abc import Callable
+from pathlib import Path
 from tkinter import filedialog, messagebox
 
 import ttkbootstrap as ttk
@@ -22,6 +23,7 @@ from guarded_flash_safety import DiskIdentity
 from guarded_restore import GuardedImagePlan
 from odinm_version import VERSION_TEXT
 from ui.guarded_single_flash import GuardedSingleFlashFrame, MODE_GUARDED, MODE_MULTI
+from ui.iso_prepare_dialog import IsoPrepareDialog
 from ui.slot_widget import SlotWidget
 
 NUM_SLOTS = 5
@@ -594,7 +596,8 @@ class MainWindow(ttk.Frame):
             title="Select image file",
             initialdir=initial_dir or None,
             filetypes=[
-                ("Disk image", "*.img *.odin *.bin *.img.gz *.gz"),
+                ("Disk or ISO image", "*.img *.odin *.bin *.img.gz *.gz *.iso"),
+                ("ISO image", "*.iso"),
                 ("ODIN image", "*.img *.odin *.bin"),
                 ("Gzipped image", "*.img.gz *.gz"),
                 ("All files", "*.*"),
@@ -602,8 +605,18 @@ class MainWindow(ttk.Frame):
         )
         if not path:
             return
+        if Path(path).suffix.casefold() == ".iso":
+            IsoPrepareDialog(self._root_win, Path(path), self._select_prepared_iso)
+            return
         if not self._validate_image(path):
             return
+        self._select_image(path)
+
+    def _select_prepared_iso(self, path: Path, description: str) -> None:
+        self._select_image(str(path))
+        self.log(f"[ISO] {description} ready: {path}")
+
+    def _select_image(self, path: str) -> None:
         self._image_var.set(path)
         self._config.set_last_image(path)
         self._refresh_image_size()

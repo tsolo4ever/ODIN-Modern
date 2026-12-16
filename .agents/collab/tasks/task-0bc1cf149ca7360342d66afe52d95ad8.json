@@ -1,0 +1,19 @@
+{
+  "created_at": "2026-11-21T09:51:42.911042Z",
+  "data": {
+    "agent_name": "Codex",
+    "expected_paths": [],
+    "plan_link": {
+      "kind": "repository",
+      "target": "OdinM_py/Implementations/ConfirmIsolation/PLAN.md"
+    },
+    "scope": "Implement metadata refresh for unconfirmed slots and asynchronous per-target volume isolation at Confirm, reused by native restore and held through failure/removal. Offline fake validation and separate packaged test build; no live hardware mutation.",
+    "title": "Refresh unconfirmed slots and isolate target volumes on Confirm"
+  },
+  "prefix": "active",
+  "record_id": "task-0bc1cf149ca7360342d66afe52d95ad8",
+  "record_type": "task",
+  "request_fingerprint": "1abc59707ed58105e2b1bf24fcd4abbc705d7ee6f746919b9ea54930e0ed1f1b",
+  "schema_version": 2,
+  "session_id": "7673fd78-7837-409d-af8b-ebd269f02f5f"
+}

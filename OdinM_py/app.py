@@ -541,6 +541,9 @@ class OdinMApp:
         if not os.path.isfile(image):
             self._window.log(f"[Error] Image not found: {image}")
             return
+        if image.casefold().endswith(".iso"):
+            self._window.log("[ISO] Select the ISO with Browse to prepare a USB disk image first.")
+            return
         drive = self._drives[idx]
         if drive is None:
             self._window.log(f"[Error] Slot {idx + 1} has no drive.")
@@ -594,6 +597,9 @@ class OdinMApp:
         if drive is None:
             return
         image = self._window.image_path
+        if image.casefold().endswith(".iso"):
+            self._window.log("[ISO] Select the ISO with Browse to prepare a USB disk image first.")
+            return
         size_bytes = drive.size_bytes
         isolation = self._confirmation.get(idx)
         if isolation is None or not isolation.active:
@@ -848,7 +854,7 @@ class OdinMApp:
                     self._window.log(
                         f"[Slot {idx + 1}] Disk signature randomized under the verified lock."
                     )
-                else:
+                elif not worker.preserves_disk_signature:
                     self._fix_disk_signature(idx)
                 if worker.has_retained_locks:
                     self._window.log(
