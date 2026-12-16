@@ -320,6 +320,59 @@ def test_matching_smart_card_outcome_is_saved_on_clear_record(root, tmp_path, mo
         panel.destroy()
 
 
+def test_records_form_uses_four_columns_and_leaves_room_for_multiple_rows(root, tmp_path):
+    panel = frame(root, tmp_path)
+    try:
+        target = panel._disks[0]
+        identity = asdict(target)
+        identity["stable_key"] = target.stable_key
+        identity["descriptor_key"] = target.descriptor_key
+        for index in range(8):
+            panel._reports.save(target, {
+                "schema_version": 1, "attempt_id": str(uuid.uuid4()),
+                "started_utc": f"2026-12-15T08:{index:02d}:00+00:00",
+                "completed_utc": f"2026-12-15T08:{index:02d}:30+00:00",
+                "level": "Clear", "status": "completed_clear", "target": identity,
+                "bytes_written": target.size_bytes, "bytes_verified": target.size_bytes,
+            })
+        panel._open_records()
+        window = panel._records_window
+        window.geometry("1598x875")
+        window.deiconify()
+        window.update()
+        assert not panel._attestation_frame.winfo_ismapped()
+        assert not panel._record_detail_label.winfo_ismapped()
+        assert not panel._unattached_frame.winfo_ismapped()
+        assert len(panel._records_tree.get_children()) == 8
+        list_height = panel._records_tree.winfo_height()
+        assert list_height >= 300
+        panel._records_tree.selection_set(panel._records_tree.get_children()[0])
+        panel._records_tree.event_generate("<<TreeviewSelect>>")
+        window.update()
+        form = panel._attestation_frame
+        assert form.winfo_ismapped()
+        assert form.winfo_reqwidth() <= 920
+        assert str(form.grid_slaves(row=0, column=1)[0].cget("textvariable")) == str(
+            panel._destroy_fields["method"]
+        )
+        assert str(form.grid_slaves(row=0, column=3)[0].cget("textvariable")) == str(
+            panel._destroy_fields["performed_by"]
+        )
+        selected_height = panel._records_tree.winfo_height()
+        assert selected_height >= 120
+        panel._deselect_record_button.invoke()
+        window.update()
+        assert not panel._records_tree.selection()
+        assert not form.winfo_ismapped()
+        assert panel._records_tree.winfo_height() > selected_height
+        panel._show_unattached_media()
+        window.update()
+        assert panel._unattached_frame.winfo_ismapped()
+        assert not panel._records_tree.selection()
+    finally:
+        panel.destroy()
+
+
 def test_unattached_destruction_record_survives_without_disk(root, tmp_path, monkeypatch):
     panel = frame(root, tmp_path)
     try:

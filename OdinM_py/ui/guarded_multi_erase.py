@@ -630,10 +630,22 @@ class GuardedMultiEraseFrame(ttk.Frame):
         window.columnconfigure(0, weight=1)
         window.rowconfigure(1, weight=1)
         self._records_window = window
+        header = ttk.Frame(window)
+        header.grid(row=0, column=0, sticky=EW, padx=10, pady=8)
+        header.columnconfigure(0, weight=1)
         ttk.Label(
-            window, text="Clear and physical destruction are separate outcomes. "
-            "Record destruction only after it has occurred.", wraplength=880,
-        ).grid(row=0, column=0, sticky=EW, padx=10, pady=8)
+            header, text="Clear and physical destruction are separate outcomes. "
+            "Record destruction only after it has occurred.", wraplength=570,
+        ).grid(row=0, column=0, sticky=W)
+        self._deselect_record_button = ttk.Button(
+            header, text="Deselect", bootstyle="secondary-outline",
+            command=self._deselect_record, state=DISABLED,
+        )
+        self._deselect_record_button.grid(row=0, column=1, padx=(8, 4))
+        ttk.Button(
+            header, text="Media Without Interface", bootstyle="warning-outline",
+            command=self._show_unattached_media,
+        ).grid(row=0, column=2, padx=(4, 0))
         self._records_tree = ttk.Treeview(
             window, columns=("target", "level", "clear", "status", "created"),
             show="headings", height=3,
@@ -649,7 +661,10 @@ class GuardedMultiEraseFrame(ttk.Frame):
         self._records_tree.grid(row=1, column=0, sticky=NSEW, padx=10)
         self._record_rows: dict[str, tuple[Path, dict]] = {}
         self._record_detail = ttk.StringVar(value="Select a record to inspect its Clear link and status.")
-        ttk.Label(window, textvariable=self._record_detail, wraplength=880).grid(
+        self._record_detail_label = ttk.Label(
+            window, textvariable=self._record_detail, wraplength=880,
+        )
+        self._record_detail_label.grid(
             row=2, column=0, sticky=EW, padx=10, pady=6,
         )
         self._records_tree.bind("<<TreeviewSelect>>", self._show_record_detail)
@@ -657,8 +672,10 @@ class GuardedMultiEraseFrame(ttk.Frame):
         attestation = ttk.LabelFrame(
             window, text="Record media destruction and matching smart card outcome",
         )
+        self._attestation_frame = attestation
         attestation.grid(row=3, column=0, sticky=EW, padx=10, pady=6)
-        attestation.columnconfigure(1, weight=1)
+        attestation.columnconfigure(1, weight=1, minsize=200)
+        attestation.columnconfigure(3, weight=1, minsize=200)
         self._destroy_fields = {
             "method": ttk.StringVar(),
             "performed_by": ttk.StringVar(),
@@ -671,7 +688,7 @@ class GuardedMultiEraseFrame(ttk.Frame):
             "associated_smart_card_identity": ttk.StringVar(),
             "associated_smart_card_evidence": ttk.StringVar(),
         }
-        for row, (key, label) in enumerate((
+        for index, (key, label) in enumerate((
             ("method", "Method"), ("performed_by", "Performed by"),
             ("performed_at", "When (ISO 8601 with timezone)"),
             ("location", "Location or provider"),
@@ -682,7 +699,11 @@ class GuardedMultiEraseFrame(ttk.Frame):
             ("associated_smart_card_identity", "Matching smart card game ID / printed ID"),
             ("associated_smart_card_evidence", "Smart card destruction evidence reference"),
         )):
-            ttk.Label(attestation, text=label).grid(row=row, column=0, sticky=W, padx=6, pady=2)
+            row, pair = divmod(index, 2)
+            label_column = pair * 2
+            ttk.Label(attestation, text=label, wraplength=190).grid(
+                row=row, column=label_column, sticky=W, padx=6, pady=2,
+            )
             if key == "method":
                 editor = ttk.Combobox(
                     attestation, textvariable=self._destroy_fields[key],
@@ -695,9 +716,9 @@ class GuardedMultiEraseFrame(ttk.Frame):
                 )
             else:
                 editor = ttk.Entry(attestation, textvariable=self._destroy_fields[key])
-            editor.grid(row=row, column=1, sticky=EW, padx=6, pady=2)
+            editor.grid(row=row, column=label_column + 1, sticky=EW, padx=6, pady=2)
         ttk.Label(attestation, text="Procedure/instructions used").grid(
-            row=10, column=0, sticky=W, padx=6, pady=3,
+            row=5, column=0, sticky=W, padx=6, pady=3,
         )
         self._procedure_text = tk.Text(attestation, height=2, wrap=tk.WORD)
         self._procedure_text.configure(
@@ -707,29 +728,30 @@ class GuardedMultiEraseFrame(ttk.Frame):
             selectbackground=getattr(colors, "selectbg", colors.primary),
             selectforeground=getattr(colors, "selectfg", colors.fg),
         )
-        self._procedure_text.grid(row=10, column=1, sticky=EW, padx=6, pady=3)
+        self._procedure_text.grid(row=5, column=1, columnspan=3, sticky=EW, padx=6, pady=3)
         ttk.Label(
             attestation, text="No manufacturer-specific procedure is verified for this model; "
                               "an empty source is recorded as unverified.", wraplength=790,
-        ).grid(row=11, column=0, columnspan=2, sticky=W, padx=6, pady=3)
+        ).grid(row=6, column=0, columnspan=4, sticky=W, padx=6, pady=3)
         ttk.Button(attestation, text="Attest Selected Record", bootstyle="danger-outline",
                    command=self._attest_selected_record).grid(
-            row=12, column=1, sticky=W, padx=6, pady=8,
+            row=7, column=2, columnspan=2, sticky=W, padx=6, pady=8,
         )
         ttk.Button(attestation, text="Record Smart Card Outcome", bootstyle="warning-outline",
                    command=self._record_smart_card_outcome).grid(
-            row=12, column=0, sticky=W, padx=6, pady=8,
+            row=7, column=0, columnspan=2, sticky=W, padx=6, pady=8,
         )
         ttk.Button(attestation, text="Prepare From Failed Clear", bootstyle="warning-outline",
                    command=self._prepare_failed_clear).grid(
-            row=13, column=1, sticky=W, padx=6, pady=(0, 8),
+            row=8, column=2, columnspan=2, sticky=W, padx=6, pady=(0, 8),
         )
         ttk.Button(attestation, text="Review Selected Clear Health", bootstyle="info-outline",
                    command=self._review_selected_clear).grid(
-            row=13, column=0, sticky=W, padx=6, pady=(0, 8),
+            row=8, column=0, columnspan=2, sticky=W, padx=6, pady=(0, 8),
         )
 
         unattached = ttk.LabelFrame(window, text="Media with no usable computer interface")
+        self._unattached_frame = unattached
         unattached.grid(row=4, column=0, sticky=EW, padx=10, pady=6)
         unattached.columnconfigure(1, weight=1)
         self._unattached_fields = {
@@ -751,8 +773,27 @@ class GuardedMultiEraseFrame(ttk.Frame):
         )
         self._refresh_records(selected_path)
 
+    def _show_record_list(self) -> None:
+        self._record_detail_label.grid_remove()
+        self._attestation_frame.grid_remove()
+        self._unattached_frame.grid_remove()
+        self._deselect_record_button.configure(state=DISABLED)
+
+    def _deselect_record(self) -> None:
+        selected = self._records_tree.selection()
+        if selected:
+            self._records_tree.selection_remove(*selected)
+        self._records_tree.focus("")
+        self._show_record_list()
+
+    def _show_unattached_media(self) -> None:
+        self._deselect_record()
+        self._unattached_frame.grid()
+        self._deselect_record_button.configure(state=NORMAL)
+
     def _refresh_records(self, selected_path: Path | None = None) -> None:
         tree = self._records_tree
+        self._show_record_list()
         tree.delete(*tree.get_children())
         self._record_rows.clear()
         try:
@@ -800,7 +841,12 @@ class GuardedMultiEraseFrame(ttk.Frame):
     def _show_record_detail(self, _event=None) -> None:
         selected = self._records_tree.selection()
         if not selected:
+            self._show_record_list()
             return
+        self._unattached_frame.grid_remove()
+        self._record_detail_label.grid()
+        self._attestation_frame.grid()
+        self._deselect_record_button.configure(state=NORMAL)
         _path, report = self._record_rows[selected[0]]
         clear = report.get("clear_before_destroy", {})
         if not isinstance(clear, dict):
