@@ -360,6 +360,11 @@ def test_records_form_uses_four_columns_and_leaves_room_for_multiple_rows(root, 
         )
         selected_height = panel._records_tree.winfo_height()
         assert selected_height >= 120
+        window.geometry("880x590")
+        window.update()
+        assert window.minsize() == (880, 590)
+        assert form.winfo_x() + form.winfo_width() <= window.winfo_width()
+        assert form.winfo_y() + form.winfo_height() <= window.winfo_height()
         panel._deselect_record_button.invoke()
         window.update()
         assert not panel._records_tree.selection()

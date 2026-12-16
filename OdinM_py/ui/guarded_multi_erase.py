@@ -625,6 +625,7 @@ class GuardedMultiEraseFrame(ttk.Frame):
         window = tk.Toplevel(self)
         window.title("Destruction Records")
         window.geometry("940x830")
+        window.minsize(880, 590)
         colors = ttk.Style().colors
         window.configure(background=colors.bg)
         window.columnconfigure(0, weight=1)
