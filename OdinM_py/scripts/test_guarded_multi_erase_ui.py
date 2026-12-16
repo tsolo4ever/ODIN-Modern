@@ -23,6 +23,7 @@ from guarded_flash_safety import (  # noqa: E402
     ProtectedRecord,
 )
 from ui import guarded_multi_erase as erase_ui  # noqa: E402
+from ui.erase_authorization_dialog import EraseAuthorizationDialog  # noqa: E402
 from ui.guarded_single_flash import MODE_MULTI  # noqa: E402
 from ui.main_window import MainWindow  # noqa: E402
 
@@ -142,10 +143,14 @@ def test_cfast_card_identity_is_shown_and_typed_before_queue(root, tmp_path, mon
         assert not panel._queue and not panel._workers
         panel._operator_var.set("Synthetic operator")
         answers = iter([
-            "Bank Buster 1.02-68645", "photo-1", "game ID 1.02-68645", "2",
-            "Bank Buster 1.02-68645", "photo-1", "game ID 1.02-68645", "2 CARD-ONE",
+            "Bank Buster 1.02-68645", "photo-1", "game ID 1.02-68645",
+            "Bank Buster 1.02-68645", "photo-1", "game ID 1.02-68645",
         ])
+        authorization = iter(["2", "2 CARD-ONE"])
         monkeypatch.setattr(erase_ui.simpledialog, "askstring", lambda *_a, **_k: next(answers))
+        monkeypatch.setattr(
+            erase_ui, "ask_guarded_authorization", lambda *_a, **_k: next(authorization),
+        )
         assert panel._authorize(0) is None
         approved = panel._authorize(0)
         assert approved[5] == media
@@ -154,6 +159,25 @@ def test_cfast_card_identity_is_shown_and_typed_before_queue(root, tmp_path, mon
         )
     finally:
         panel.destroy()
+
+
+def test_authorization_dialog_copies_id_but_does_not_submit(root):
+    dialog = EraseAuthorizationDialog(
+        root, title="Authorize Clear", message="Synthetic target",
+        expected_text="2 CARD-ONE",
+    )
+    try:
+        assert dialog.cget("background") == ttk.Style().colors.bg
+        assert dialog._id_entry.get() == "2 CARD-ONE"
+        dialog._copy_button.invoke()
+        assert root.clipboard_get() == "2 CARD-ONE"
+        assert dialog.result is None
+        dialog._entry.insert(0, "2 CARD-ONE")
+        dialog._authorize()
+        assert dialog.result == "2 CARD-ONE"
+    finally:
+        if dialog.winfo_exists():
+            dialog.destroy()
 
 
 def test_erase_canvas_and_log_follow_dark_theme(root, tmp_path):
@@ -189,7 +213,7 @@ def test_saved_clear_reenables_destroy_after_target_refresh(root, tmp_path, monk
         panel._level_var.set("Destroy")
         panel._on_level_change()
         assert str(panel._slots[0]._btn.cget("state")) == "normal"
-        monkeypatch.setattr(erase_ui.simpledialog, "askstring", lambda *_a, **_k: "2")
+        monkeypatch.setattr(erase_ui, "ask_guarded_authorization", lambda *_a, **_k: "2")
         assert panel._authorize(0)[4] == path
         panel._open_health_review(path)
         assert panel._health_window.winfo_exists()
@@ -338,18 +362,21 @@ def test_start_all_requires_each_disk_number(root, tmp_path, monkeypatch):
         def join(self):
             pass
 
-    answers = iter([
-        "Software A", "", "", "2",
-        "Software B", "", "", "wrong",
-    ])
+    answers = iter(["Software A", "", "", "Software B", "", ""])
+    authorization = iter(["2", "wrong"])
 
     def answer(_title, prompt, **_kwargs):
         prompts.append(prompt)
         return next(answers)
 
+    def authorize(_parent, *, message, **_kwargs):
+        prompts.append(message)
+        return next(authorization)
+
     try:
         monkeypatch.setattr(erase_ui, "EraseWorker", FakeWorker)
         monkeypatch.setattr(erase_ui.simpledialog, "askstring", answer)
+        monkeypatch.setattr(erase_ui, "ask_guarded_authorization", authorize)
         panel._operator_var.set("Synthetic operator")
         panel._start_all()
         assert len(prompts) == 8

@@ -29,6 +29,7 @@ from guarded_flash_safety import (
 )
 from ui.slot_widget import SlotWidget
 from ui.crystaldiskinfo_paste import CrystalDiskInfoPasteDialog
+from ui.erase_authorization_dialog import ask_guarded_authorization
 
 
 MODE_ERASE = "Guarded Multi Erase - Physical Drives & Removable"
@@ -476,14 +477,12 @@ class GuardedMultiEraseFrame(ttk.Frame):
                f"Verified Clear: {clear['attempt_id']} at {clear['completed_utc']}. "
                "Confirm this media has not been written to or reused since that Clear. "
                "This records a pending physical-destruction handoff; it does not erase the disk.")
-            + (f"\n\nPaste or type '{self._authorization_text(idx)}' to authorize:"
-               if media is not None else
-               f"\n\nPaste or type disk number {disk.disk_number} to authorize:")
-        )
-        entered = simpledialog.askstring(
-            f"Authorize {level.value}", message, parent=self.winfo_toplevel(),
         )
         expected_entry = self._authorization_text(idx)
+        entered = ask_guarded_authorization(
+            self.winfo_toplevel(), title=f"Authorize {level.value}",
+            message=message, expected_text=expected_entry,
+        )
         if entered is None or entered.strip() != expected_entry:
             self._log(f"[Disk {disk.disk_number}] Authorization declined or incorrect.")
             return None
