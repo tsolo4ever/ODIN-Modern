@@ -1,0 +1,38 @@
+{
+  "created_at": "2026-12-19T08:08:41.396713Z",
+  "data": {
+    "acknowledgement_requested": true,
+    "agent_name": "Codex",
+    "blockers": [],
+    "completed_items": [
+      "Packaged Python 3.12 single-file executable",
+      "Atomically replaced D:/Utilities/Odin_py/OdinM_py.exe",
+      "Verified live and backup SHA-256 hashes",
+      "Committed source fix locally without pushing"
+    ],
+    "evidence_links": [],
+    "git_base": "12337ef698c98a14282b7fedfe97ddb26281acd8",
+    "git_head": "7ee62a9f49432dba56091d0888bb84fa0cbe9964",
+    "next_steps": [
+      "Run separately authorized physical CFast acceptance test when ready"
+    ],
+    "open_questions": [],
+    "reason": "",
+    "relevant_paths": [
+      "OdinM_py/erase_worker.py",
+      "OdinM_py/scripts/test_guarded_multi_erase.py"
+    ],
+    "status": "completed",
+    "summary": "Guarded Clear offline fix packaged and deployed to production OdinM_py.exe with verified rollback backup.",
+    "target_agent_label": "",
+    "target_reader_id": "",
+    "task_id": "task-555b8d38c2963d614df2fb2caf97ff3c",
+    "validation_checkpoint_ids": []
+  },
+  "prefix": "active",
+  "record_id": "handoff-a856eb9e21b29ea61f0bfb10d98e2d08",
+  "record_type": "handoff",
+  "request_fingerprint": "b1dc35918a4470a583c38258b350aa84c90052163a3dca5b674728846ad6b6f7",
+  "schema_version": 2,
+  "session_id": "a8ce1d12-4ba2-40d2-8aee-ccddbbab8208"
+}
