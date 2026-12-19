@@ -1,0 +1,38 @@
+{
+  "created_at": "2026-12-19T07:37:52.321850Z",
+  "data": {
+    "acknowledgement_requested": true,
+    "agent_name": "Codex",
+    "blockers": [],
+    "completed_items": [
+      "Reused verified Windows offline transition from source handoff",
+      "Recorded preparation and restoration in Clear JSON report",
+      "Added mocked safety and cleanup tests; relevant tests and build passed"
+    ],
+    "evidence_links": [],
+    "git_base": "",
+    "git_head": "12337ef698c98a14282b7fedfe97ddb26281acd8",
+    "next_steps": [
+      "Review and commit the two modified Python files",
+      "Validate on physical CFast hardware only with separate authorization"
+    ],
+    "open_questions": [],
+    "reason": "",
+    "relevant_paths": [
+      "OdinM_py/erase_worker.py",
+      "OdinM_py/scripts/test_guarded_multi_erase.py"
+    ],
+    "status": "completed",
+    "summary": "Guarded Clear offline preparation implemented and mocked tests passed; no hardware test or deployment.",
+    "target_agent_label": "",
+    "target_reader_id": "",
+    "task_id": "task-555b8d38c2963d614df2fb2caf97ff3c",
+    "validation_checkpoint_ids": []
+  },
+  "prefix": "active",
+  "record_id": "handoff-fb94c44ffe4e22272dcad59e8244b823",
+  "record_type": "handoff",
+  "request_fingerprint": "d0acb66787d42de9670bf641bd8c75c53afdcfa2b5d263fde53f2295aa1c67d4",
+  "schema_version": 2,
+  "session_id": "c846e0bd-940b-4ee7-85e8-2de8e0900bf6"
+}

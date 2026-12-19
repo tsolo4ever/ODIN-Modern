@@ -1,0 +1,22 @@
+{
+  "created_at": "2026-12-19T07:37:56.201901Z",
+  "data": {
+    "handoff_id": "handoff-fb94c44ffe4e22272dcad59e8244b823",
+    "linked_validation": false,
+    "recovered": false,
+    "released_claims": [
+      "OdinM_py/erase_worker.py",
+      "OdinM_py/scripts/test_guarded_multi_erase.py",
+      "OdinM_py/used_block_source_session.py"
+    ],
+    "signed_out_at": "2026-12-19T07:37:56.186213Z",
+    "task_id": "task-555b8d38c2963d614df2fb2caf97ff3c",
+    "warnings": []
+  },
+  "prefix": "active",
+  "record_id": "finalization-81c1338780a495971670ac91afa2e7da",
+  "record_type": "finalization",
+  "request_fingerprint": "8334f1c85cfc039f61f3fa36c3675900ee0e768fdb65ff165cf9459a1b6d19a0",
+  "schema_version": 2,
+  "session_id": "c846e0bd-940b-4ee7-85e8-2de8e0900bf6"
+}
