@@ -118,9 +118,27 @@ class FakeLease:
         return None
 
 
+class FakePreparation:
+    def __init__(self, _disk, _revalidate, report):
+        self.prepared = False
+        self.required = False
+        self.record = report.setdefault("disk_preparation", {})
+
+    def prepare(self):
+        self.prepared = True
+        self.record["preparation"] = "verified_offline"
+
+    def verify(self):
+        return None
+
+    def restore(self):
+        self.record["restoration"] = "verified_original_state"
+
+
 def clear_with_fakes(expected, protected, reports, *, inventory=None, cancel=None, data=None,
                      media=None, media_probe=None, fake_disk_type=FakeDisk,
-                     retry_wait=lambda _seconds: None):
+                     retry_wait=lambda _seconds: None, preparation_factory=FakePreparation,
+                     lease_factory=FakeLease):
     data = data if data is not None else bytearray(b"X" * 4096)
     events = []
 
@@ -131,7 +149,7 @@ def clear_with_fakes(expected, protected, reports, *, inventory=None, cancel=Non
     def isolate(_disk, _image, **_kwargs):
         assert _kwargs["allow_fixed"] is True
         events.append("isolate")
-        return FakeLease()
+        return lease_factory()
 
     outcome = run_clear(
         expected, protected, reports, confirmed_disk_number=expected.disk_number,
@@ -144,6 +162,7 @@ def clear_with_fakes(expected, protected, reports, *, inventory=None, cancel=Non
         bridge_probe=lambda: False,
         expected_media_identity=media,
         retry_wait=retry_wait,
+        preparation_factory=preparation_factory,
         **({"media_probe": media_probe} if media_probe is not None else {}),
     )
     return outcome, data, events
@@ -167,6 +186,348 @@ def test_clear_writes_and_reads_back_entire_addressable_disk(removable):
         assert report["media_label"]["text"] == "Synthetic software v1"
         assert report["associated_smart_card"]["identity"] == "SMART-CARD-1"
         assert report["associated_smart_card"]["destruction_status"] == "not_attested"
+
+
+class OfflineWorld:
+    def __init__(self, target, *, offline=False):
+        self.target = target
+        self.row = {
+            "number": target.disk_number, "size": target.size_bytes,
+            "unique": target.unique_id, "bus": target.bus_type,
+            "pnp": "SYNTHETIC-PNP-3", "offline": offline,
+            "system": False, "boot": False,
+        }
+        self.events = []
+        self.no_change = False
+        self.fail_offline = False
+        self.fail_restore = False
+        self.swap_after_offline = False
+
+    def inventory(self):
+        self.events.append("state_query")
+        return [self.row.copy()]
+
+    def transition(self, _identity, offline):
+        self.events.append("offline" if offline else "online")
+        if offline and self.fail_offline:
+            raise OSError("synthetic offline failure")
+        if not offline and self.fail_restore:
+            raise OSError("synthetic online failure")
+        if not self.no_change:
+            self.row["offline"] = offline
+        if offline and self.swap_after_offline:
+            self.target = replace(self.target, location="other-port")
+
+    def factory(self, target, revalidate, report):
+        return erase_module.ClearDiskPreparation(
+            target, revalidate, report, inventory=self.inventory,
+            transition=self.transition,
+        )
+
+
+def test_fixed_usb_clear_offlines_verifies_and_restores():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        target = disk(removable=False)
+        world = OfflineWorld(target)
+        result, data, events = clear_with_fakes(
+            target, protected, reports, inventory=lambda: [disk(0), world.target],
+            preparation_factory=world.factory,
+        )
+        assert result.status == "completed_clear"
+        assert data == bytes(len(data))
+        assert events[0] == "isolate"
+        assert world.events.index("offline") < world.events.index("online")
+        assert world.row["offline"] is False
+        record = reports.load(result.report_path)["disk_preparation"]
+        assert record == {
+            "offline_required": True, "original_offline": False,
+            "preparation": "verified_offline", "restoration": "verified_original_state",
+        }
+
+
+def test_cfast_reader_requires_offline_even_if_removable_signal_is_true():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        target = disk(model="SanDisk CFast SDDR-299")
+        media = EraseMediaIdentity("CFast card", "CARD-ONE", "1.0", 4096)
+        world = OfflineWorld(target)
+        result, _data, _events = clear_with_fakes(
+            target, protected, reports, inventory=lambda: [disk(0), world.target],
+            media=media, media_probe=lambda _disk: media,
+            preparation_factory=world.factory,
+        )
+        assert result.status == "completed_clear"
+        assert "offline" in world.events and "online" in world.events
+
+
+def test_removable_media_does_not_request_unsupported_offline_transition():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        target = disk(removable=True)
+        world = OfflineWorld(target)
+        world.inventory = lambda: (_ for _ in ()).throw(OSError("offline unsupported"))
+        result, _data, _events = clear_with_fakes(
+            target, protected, reports, inventory=lambda: [disk(0), target],
+            preparation_factory=world.factory,
+        )
+        assert result.status == "completed_clear"
+        assert reports.load(result.report_path)["disk_preparation"]["preparation"] == (
+            "offline_not_required_for_removable_media"
+        )
+
+
+@pytest.mark.parametrize("failure", ["command", "no_change", "identity"])
+def test_offline_preparation_failure_blocks_raw_write_and_is_reported(failure):
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        target = disk(removable=False)
+        world = OfflineWorld(target)
+        world.fail_offline = failure == "command"
+        world.no_change = failure == "no_change"
+        world.swap_after_offline = failure == "identity"
+        data = bytearray(b"X" * 4096)
+        with pytest.raises(EraseError):
+            clear_with_fakes(
+                target, protected, reports, inventory=lambda: [disk(0), world.target],
+                data=data, preparation_factory=world.factory,
+            )
+        assert data == b"X" * 4096
+        record = reports.list_reports()[0][1]
+        assert record["status"] == (
+            "partial_or_unknown" if failure == "identity" else "failed_before_change"
+        )
+        assert record["disk_preparation"]["preparation"] == "offline_attempted"
+        if failure == "identity":
+            assert "online" not in world.events
+            assert record["disk_preparation"]["restoration"] == "failed_or_indeterminate"
+        else:
+            assert record["disk_preparation"]["restoration"] == "verified_original_state"
+
+
+def test_originally_offline_disk_remains_offline_after_clear():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        target = disk(removable=False)
+        world = OfflineWorld(target, offline=True)
+        result, _data, _events = clear_with_fakes(
+            target, protected, reports, inventory=lambda: [disk(0), target],
+            preparation_factory=world.factory,
+        )
+        assert result.status == "completed_clear"
+        assert world.row["offline"] is True
+        assert "offline" not in world.events and "online" not in world.events
+        assert reports.load(result.report_path)["disk_preparation"]["original_offline"] is True
+
+
+def test_cancel_after_offline_restores_before_reporting_cancelled():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        target = disk(removable=False)
+        world = OfflineWorld(target)
+        checks = iter([False, True, True])
+        result, data, events = clear_with_fakes(
+            target, protected, reports, inventory=lambda: [disk(0), target],
+            cancel=lambda: next(checks, True), preparation_factory=world.factory,
+        )
+        assert result.status == "cancelled_before_change"
+        assert data == b"X" * 4096
+        assert "write_open" not in events
+        assert world.row["offline"] is False
+        assert reports.load(result.report_path)["disk_preparation"]["restoration"] == "verified_original_state"
+
+
+def test_cancel_after_write_restores_disk_without_completed_clear():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        target = disk(removable=False)
+        world = OfflineWorld(target)
+        checks = iter([False, False, False, True])
+        result, _data, _events = clear_with_fakes(
+            target, protected, reports, inventory=lambda: [disk(0), target],
+            cancel=lambda: next(checks, True), preparation_factory=world.factory,
+        )
+        assert result.status == "partial_or_unverified"
+        assert result.bytes_written > 0
+        assert world.row["offline"] is False
+        assert reports.load(result.report_path)["disk_preparation"]["restoration"] == (
+            "verified_original_state"
+        )
+
+
+def test_failed_write_restores_disk_and_failed_restore_never_reports_completed():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        target = disk(removable=False)
+        world = OfflineWorld(target)
+
+        class FailedWrite(FakeDisk):
+            def write(self, _block):
+                raise OSError("synthetic write failed")
+
+        with pytest.raises(EraseError, match="write failed"):
+            clear_with_fakes(
+                target, protected, reports, inventory=lambda: [disk(0), target],
+                fake_disk_type=FailedWrite, preparation_factory=world.factory,
+            )
+        assert world.row["offline"] is False
+        assert reports.list_reports()[0][1]["disk_preparation"]["restoration"] == (
+            "verified_original_state"
+        )
+
+        world.fail_restore = True
+        with pytest.raises(EraseError, match="restoration failed"):
+            clear_with_fakes(
+                target, protected, reports, inventory=lambda: [disk(0), target],
+                preparation_factory=world.factory,
+            )
+        assert world.row["offline"] is True
+        assert any(record["status"] == "partial_or_unknown"
+                   and record["disk_preparation"]["restoration"] == "failed_or_indeterminate"
+                   for _path, record in reports.list_reports())
+
+
+def test_volume_isolation_cleanup_failure_still_restores_offline_state():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        target = disk(removable=False)
+        world = OfflineWorld(target)
+
+        class BadLease(FakeLease):
+            def close(self):
+                raise OSError("synthetic lock release failure")
+
+        with pytest.raises(EraseError, match="isolation cleanup failed"):
+            clear_with_fakes(
+                target, protected, reports, inventory=lambda: [disk(0), target],
+                preparation_factory=world.factory, lease_factory=BadLease,
+            )
+        assert world.row["offline"] is False
+        report = reports.list_reports()[0][1]
+        assert report["status"] == "partial_or_unknown"
+        assert report["disk_preparation"]["restoration"] == "verified_original_state"
+
+
+def test_protected_disk_never_reaches_offline_preparation():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        target = disk(removable=False, system_reasons=("Windows system disk",))
+        world = OfflineWorld(target)
+        with pytest.raises(EraseError, match="excluded"):
+            clear_with_fakes(
+                target, protected, reports, inventory=lambda: [disk(0), target],
+                preparation_factory=world.factory,
+            )
+        assert world.events == []
+
+
+def test_device_removal_during_offline_preparation_never_restores_by_disk_number():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        target = disk(removable=False)
+        world = OfflineWorld(target)
+        removed = False
+
+        def transition(identity, offline):
+            nonlocal removed
+            world.events.append("offline" if offline else "online")
+            if offline:
+                removed = True
+            else:
+                raise AssertionError("removed disk must not be brought online")
+
+        world.transition = transition
+        world.inventory = lambda: [] if removed else [world.row.copy()]
+        data = bytearray(b"X" * 4096)
+        with pytest.raises(EraseError, match="missing"):
+            clear_with_fakes(
+                target, protected, reports,
+                inventory=lambda: [disk(0)] if removed else [disk(0), target],
+                data=data, preparation_factory=world.factory,
+            )
+        assert data == b"X" * 4096
+        assert world.events.count("offline") == 1
+        assert "online" not in world.events
+        record = reports.list_reports()[0][1]
+        assert record["status"] == "partial_or_unknown"
+        assert record["disk_preparation"]["restoration"] == "failed_or_indeterminate"
+
+
+def test_offline_transition_can_remove_volume_paths_without_changing_hardware():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        target = disk(model="SanDisk CFast SDDR-299", removable=False, mounted_volumes=(
+            "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\",
+        ))
+        media = EraseMediaIdentity("CFast card", "CARD-ONE", "1.0", 4096)
+        world = OfflineWorld(target)
+        original_transition = world.transition
+
+        def transition(identity, offline):
+            original_transition(identity, offline)
+            world.target = replace(world.target, mounted_volumes=() if offline else target.mounted_volumes)
+
+        world.transition = transition
+        result, _data, _events = clear_with_fakes(
+            target, protected, reports, inventory=lambda: [disk(0), world.target],
+            media=media, media_probe=lambda _disk: media,
+            preparation_factory=world.factory,
+        )
+        assert result.status == "completed_clear"
+        assert world.row["offline"] is False
+
+
+def test_non_cfast_volume_identity_change_blocks_clear():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        target = disk(removable=False, mounted_volumes=(
+            "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\",
+        ))
+        world = OfflineWorld(target)
+        original_transition = world.transition
+
+        def transition(identity, offline):
+            original_transition(identity, offline)
+            if offline:
+                world.target = replace(world.target, mounted_volumes=())
+
+        world.transition = transition
+        data = bytearray(b"X" * 4096)
+        with pytest.raises(EraseError, match="classification changed"):
+            clear_with_fakes(
+                target, protected, reports, inventory=lambda: [disk(0), world.target],
+                data=data, preparation_factory=world.factory,
+            )
+        assert data == b"X" * 4096
+        assert reports.list_reports()[0][1]["status"] == "partial_or_unknown"
+
+
+def test_disk_coming_online_again_before_write_aborts_clear():
+    with tempfile.TemporaryDirectory() as folder:
+        protected, reports = stores(folder)
+        target = disk(removable=False)
+        world = OfflineWorld(target)
+        original_inventory = world.inventory
+        queries = 0
+
+        def inventory():
+            nonlocal queries
+            queries += 1
+            if queries == 3:
+                world.row["offline"] = False
+            return original_inventory()
+
+        world.inventory = inventory
+        data = bytearray(b"X" * 4096)
+        with pytest.raises(EraseError, match="not verified offline"):
+            clear_with_fakes(
+                target, protected, reports, inventory=lambda: [disk(0), target],
+                data=data, preparation_factory=world.factory,
+            )
+        assert data == b"X" * 4096
+        record = reports.list_reports()[0][1]
+        assert record["status"] == "partial_or_unknown"
+        assert record["disk_preparation"]["restoration"] == "failed_or_indeterminate"
 
 
 def test_completed_clear_named_only_after_verification_and_report_size_limited():
@@ -771,6 +1132,7 @@ def test_cfast_clear_pins_card_and_blocks_swap_before_first_write():
                 disk_factory=lambda _path, write=False: FakeDisk(changed, write=write),
                 flush_provider=lambda _disk: None, bridge_probe=lambda: False,
                 expected_media_identity=media, media_probe=swapped,
+                preparation_factory=FakePreparation,
             )
         assert changed == b"X" * 4096
         statuses = [report["status"] for _path, report in reports.list_reports()]

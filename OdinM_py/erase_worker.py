@@ -10,7 +10,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -26,6 +26,7 @@ from guarded_flash_safety import (
 )
 from runtime_interlock import wsl_bridge_running
 from scripts import pyimager
+from used_block_source_session import _find_disk, _set_offline, _windows_disks
 
 
 CHUNK_BYTES = 8 << 20
@@ -111,6 +112,7 @@ def revalidate_erase_target(
     inventory_provider: Callable[[], list[DiskIdentity]] = query_windows_storage_inventory,
     expected_media_identity: EraseMediaIdentity | None = None,
     media_probe: Callable[[DiskIdentity], EraseMediaIdentity] = identify_cfast_media,
+    allow_volume_changes: bool = False,
 ) -> DiskIdentity:
     records = store.load()
     if not records:
@@ -123,7 +125,10 @@ def revalidate_erase_target(
     decision = matches[0]
     if not decision.eligible:
         raise EraseError("selected disk is excluded: " + "; ".join(decision.reasons))
-    if _identity(decision.disk) != _identity(expected):
+    card_identity_pinned = is_cfast_reader(decision.disk) and expected_media_identity is not None
+    comparison = (replace(decision.disk, mounted_volumes=expected.mounted_volumes)
+                  if allow_volume_changes and card_identity_pinned else decision.disk)
+    if _identity(comparison) != _identity(expected):
         raise EraseError("selected disk identity or classification changed")
     if is_cfast_reader(decision.disk):
         if expected_media_identity is None:
@@ -134,6 +139,93 @@ def revalidate_erase_target(
     elif expected_media_identity is not None:
         raise EraseError("selected media identity no longer matches a CFast reader")
     return decision.disk
+
+
+class ClearDiskPreparation:
+    """Keep Windows ownership state for a guarded physical Clear attempt."""
+
+    def __init__(self, disk: DiskIdentity, revalidate: Callable[..., DiskIdentity],
+                 report: dict[str, Any], *,
+                 inventory: Callable[[], list[dict]] = _windows_disks,
+                 transition: Callable[[dict, bool], None] = _set_offline):
+        self.disk = disk
+        self.revalidate = revalidate
+        self.inventory = inventory
+        self.transition = transition
+        self.required = not disk.removable or is_cfast_reader(disk)
+        self.identity = None
+        self.attempted = False
+        self.prepared = False
+        self.original_offline = None
+        self.record = report.setdefault("disk_preparation", {
+            "offline_required": self.required,
+            "original_offline": None,
+            "preparation": "not_started",
+            "restoration": "not_needed",
+        })
+
+    def _state(self) -> dict:
+        rows = self.inventory()
+        matches = [row for row in rows if row.get("number") == self.disk.disk_number
+                   and row.get("size") == self.disk.size_bytes
+                   and str(row.get("unique", "")).casefold() == self.disk.unique_id.casefold()
+                   and row.get("bus") == self.disk.bus_type and row.get("pnp")]
+        if len(matches) != 1:
+            raise EraseError("Windows disk state identity is missing or ambiguous")
+        row = matches[0]
+        if row.get("system") or row.get("boot"):
+            raise EraseError("Windows identifies the target as protected system storage")
+        if self.identity is not None:
+            row = _find_disk(self.identity, rows)
+            if row["number"] != self.disk.disk_number or row["bus"] != self.disk.bus_type:
+                raise EraseError("Windows disk state identity changed")
+        return row
+
+    def prepare(self) -> None:
+        if not self.required:
+            self.record["preparation"] = "offline_not_required_for_removable_media"
+            return
+        self.revalidate()
+        row = self._state()
+        self.identity = {key: row[key] for key in ("pnp", "unique", "size")}
+        self.original_offline = bool(row["offline"])
+        self.record["original_offline"] = self.original_offline
+        self.record["preparation"] = "already_offline" if self.original_offline else "offline_attempted"
+        if not self.original_offline:
+            self.attempted = True
+            self.transition(self.identity, True)
+        if not self._state()["offline"]:
+            raise EraseError("Windows did not verify the target offline")
+        self.revalidate(allow_volume_changes=True)
+        self.prepared = True
+        self.record["preparation"] = "verified_offline"
+
+    def verify(self) -> None:
+        if self.required:
+            if not self.prepared or not self._state()["offline"]:
+                raise EraseError("target is not verified offline before raw disk access")
+            self.revalidate(allow_volume_changes=True)
+
+    def restore(self) -> None:
+        if not self.required or self.identity is None:
+            return
+        try:
+            self.revalidate(allow_volume_changes=True)
+            row = self._state()
+            if self.prepared and not row["offline"]:
+                raise EraseError("target lost its verified offline state during Clear")
+            if self.attempted and not self.original_offline and row["offline"]:
+                self.record["restoration"] = "online_attempted"
+                self.transition(self.identity, False)
+            row = self._state()
+            self.revalidate(allow_volume_changes=True)
+            if bool(row["offline"]) != self.original_offline:
+                raise EraseError("Windows did not verify the original disk offline state")
+            self.record["restoration"] = "verified_original_state"
+        except Exception as exc:
+            self.record["restoration"] = "failed_or_indeterminate"
+            self.record["restoration_error"] = f"{type(exc).__name__}: {exc}"
+            raise
 
 
 def _flush(target: Any) -> None:
@@ -181,6 +273,7 @@ def run_clear(
     expected_media_identity: EraseMediaIdentity | None = None,
     media_probe: Callable[[DiskIdentity], EraseMediaIdentity] = identify_cfast_media,
     retry_wait: Callable[[float], None] = time.sleep,
+    preparation_factory: Callable[..., Any] = ClearDiskPreparation,
 ) -> EraseResult:
     if confirmed_disk_number != expected.disk_number:
         raise EraseError("typed disk number does not match the selected disk")
@@ -207,38 +300,66 @@ def run_clear(
     }
     if expected_media_identity is not None:
         report["target"]["media_identity"] = asdict(expected_media_identity)
+    report["disk_preparation"] = {
+        "offline_required": not current.removable or is_cfast_reader(current),
+        "original_offline": None,
+        "preparation": "not_started",
+        "restoration": "not_needed",
+    }
     report_path = reports.save(current, report)
     lease = None
+    preparation = None
     write_attempted = False
+    restoration_failed = False
+    failure = None
     try:
         if should_cancel():
             report["status"] = "cancelled_before_change"
         else:
-            def target_provider(number, _image_path, _store, **_ignored):
-                if number != expected.disk_number:
-                    raise EraseError("selected disk number changed")
+            def target_provider_check(*, allow_volume_changes=False):
                 return revalidate_erase_target(
                     expected, store, inventory_provider=inventory_provider,
                     expected_media_identity=expected_media_identity, media_probe=media_probe,
+                    allow_volume_changes=allow_volume_changes,
                 )
 
+            def target_provider(number, _image_path, _store, **_ignored):
+                if number != expected.disk_number:
+                    raise EraseError("selected disk number changed")
+                return target_provider_check(
+                    allow_volume_changes=bool(preparation and preparation.prepared)
+                )
+
+            def validate_lease(disk):
+                comparison = (replace(disk, mounted_volumes=lease.disk.mounted_volumes)
+                              if preparation.required and preparation.prepared
+                              and expected_media_identity is not None
+                              and is_cfast_reader(disk)
+                              and hasattr(lease, "disk") else disk)
+                lease.validate(comparison)
+
+            preparation = preparation_factory(current, target_provider_check, report)
             lease = isolate_provider(
                 current, "", allow_fixed=True, target_provider=target_provider,
             )
+            preparation.prepare()
             current = revalidate_erase_target(
                 expected, store, inventory_provider=inventory_provider,
                 expected_media_identity=expected_media_identity, media_probe=media_probe,
+                allow_volume_changes=preparation.prepared,
             )
-            lease.validate(current)
+            validate_lease(current)
             report["status"] = "in_progress_or_interrupted"
             reports.save(current, report)
+            cancelled_during_preparation = preparation.required and should_cancel()
             for attempt in range(2):
-                if attempt and should_cancel():
+                if cancelled_during_preparation or (attempt and should_cancel()):
                     break
                 if attempt:
                     current = revalidate_erase_target(
                         expected, store, inventory_provider=inventory_provider,
                         expected_media_identity=expected_media_identity, media_probe=media_probe,
+                        allow_volume_changes=preparation.prepared,
                     )
                     lease = isolate_provider(
                         current, "", allow_fixed=True, target_provider=target_provider,
@@ -246,8 +367,10 @@ def run_clear(
                     current = revalidate_erase_target(
                         expected, store, inventory_provider=inventory_provider,
                         expected_media_identity=expected_media_identity, media_probe=media_probe,
+                        allow_volume_changes=preparation.prepared,
                     )
-                    lease.validate(current)
+                    validate_lease(current)
+                preparation.verify()
                 first_write_not_ready = False
                 with disk_factory(current.raw_device_path, write=True) as target:
                     if target.size != current.size_bytes or target.size <= 0:
@@ -256,6 +379,7 @@ def run_clear(
                         revalidate_erase_target(
                             expected, store, inventory_provider=inventory_provider,
                             expected_media_identity=expected_media_identity, media_probe=media_probe,
+                            allow_volume_changes=preparation.prepared,
                         )
                     sector = target.sector_size
                     if sector <= 0 or target.size % sector:
@@ -309,8 +433,10 @@ def run_clear(
                 current = revalidate_erase_target(
                     expected, store, inventory_provider=inventory_provider,
                     expected_media_identity=expected_media_identity, media_probe=media_probe,
+                    allow_volume_changes=preparation.prepared,
                 )
-                lease.validate(current)
+                validate_lease(current)
+                preparation.verify()
                 with disk_factory(current.raw_device_path) as target:
                     if target.size != current.size_bytes:
                         raise EraseError("target capacity changed before verification", target_may_be_changed=True)
@@ -333,19 +459,35 @@ def run_clear(
                         "This does not establish that flash spare or remapped cells were purged."
                     )
     except Exception as exc:
+        failure = exc
         report["status"] = "partial_or_unknown" if write_attempted else "failed_before_change"
         report["detail"] = f"{type(exc).__name__}: {exc}"
-        report["completed_utc"] = _utc_now()
-        report_path = reports.save(expected, report)
-        raise EraseError(
-            f"{report['detail']} (report: {report_path})",
-            target_may_be_changed=write_attempted,
-        ) from exc
     finally:
         if lease is not None:
-            lease.close()
-    report["completed_utc"] = _utc_now()
-    report_path = reports.save(expected, report)
+            try:
+                lease.close()
+            except Exception as exc:
+                failure = failure or exc
+                restoration_failed = True
+                report["status"] = "partial_or_unknown"
+                report["detail"] = (report["detail"] + "; " if report["detail"] else "") + (
+                    f"volume isolation cleanup failed: {type(exc).__name__}: {exc}")
+        if preparation is not None:
+            try:
+                preparation.restore()
+            except Exception as exc:
+                failure = failure or exc
+                restoration_failed = True
+                report["status"] = "partial_or_unknown"
+                report["detail"] = (report["detail"] + "; " if report["detail"] else "") + (
+                    f"disk state restoration failed: {type(exc).__name__}: {exc}")
+        report["completed_utc"] = _utc_now()
+        report_path = reports.save(expected, report)
+    if failure is not None:
+        raise EraseError(
+            f"{report['detail']} (report: {report_path})",
+            target_may_be_changed=write_attempted or restoration_failed,
+        ) from failure
     return EraseResult(
         EraseLevel.CLEAR, report["status"], report["bytes_written"],
         report["bytes_verified"], report_path,
